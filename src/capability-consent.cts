@@ -41,6 +41,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
+// eslint-disable-next-line @typescript-eslint/no-require-imports -- export= CommonJS leaf
+import durableFs = require('./durable-fs.cjs');
+const { durableWriteFileSync } = durableFs;
 
 /* eslint-disable @typescript-eslint/no-require-imports */
 const ledgerMod = require('./capability-ledger.cjs') as {
@@ -718,115 +721,30 @@ function releaseConsentLock(handle: ConsentLock | null): void {
 }
 
 // ---------------------------------------------------------------------------
-// Atomic + durable write (mirrors capability-ledger.writeLedger)
+// Atomic + durable write (shared with capability-ledger via durable-fs)
 // ---------------------------------------------------------------------------
 
-/**
- * Errnos from a directory fsync that are tolerated (platforms/filesystems disallowing dir fsync).
- * WIN-4 (#1459 round 2): ENOENT is tolerated too — the containing dir can vanish between rename and
- * fsync on an aggressively-swept tmp tree (Windows/CI), and a missing dir cannot be fsync'd.
- */
-const DIR_FSYNC_TOLERATED_ERRNOS = new Set(['EISDIR', 'EPERM', 'EINVAL', 'EBADF', 'ENOENT']);
-
-/** fsync the directory containing `dest` so a rename is durable across a power loss (best-effort). */
-function fsyncContainingDir(dest: string): void {
-  let dirFd: number | null = null;
-  try {
-    dirFd = fs.openSync(path.dirname(dest), 'r');
-    fs.fsyncSync(dirFd);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code !== undefined && !DIR_FSYNC_TOLERATED_ERRNOS.has(code)) {
-      throw new Error(
-        `Directory fsync of "${path.dirname(dest)}" failed (${code}); durability of the consent ` +
-        `store rename could NOT be confirmed: ${(err as Error).message}`,
-      );
-    }
-    /* tolerated errno (or no code) — best-effort */
-  } finally {
-    if (dirFd !== null) { try { fs.closeSync(dirFd); } catch { /* best-effort */ } }
-  }
-}
-
-/** WIN-1: rename errnos that are transient on Windows (AV scanner / indexer holding a brief lock). */
-const RENAME_RETRY_ERRNOS = new Set(['EPERM', 'EBUSY', 'EACCES']);
-const RENAME_MAX_ATTEMPTS = 3;
-const RENAME_RETRY_BACKOFF_MS = 50;
-let _renameSleepBuf: Int32Array | null = null;
-function renameBackoff(): void {
-  if (_renameSleepBuf === null) _renameSleepBuf = new Int32Array(new SharedArrayBuffer(4));
-  Atomics.wait(_renameSleepBuf, 0, 0, RENAME_RETRY_BACKOFF_MS);
-}
 
 /**
  * Serialize the store to disk atomically + durably (tmp with O_EXCL → write-all → fsync → close →
- * rename → dir fsync; temp cleaned up on any failure). Mirrors the capability-ledger writeLedger
- * durability idiom so a crash/power-loss mid-write can never produce a truncated consent store.
- *
- * WIN-1 / CONSENT-ATOMIC-WRITE parity (#1459 round 2): the renameSync is retried with backoff on the
- * transient Windows AV/indexer errnos (EPERM/EBUSY/EACCES), matching writeLedger.
+ * rename → dir fsync; temp cleaned up on any failure). The shared durable-fs leaf also backs
+ * capability-ledger, preserving their Windows retry and crash-durability parity without duplicate
+ * implementations.
  *
  * The on-disk JSON uses the unambiguous JSON-object disk key (WIN-3); the in-memory store is keyed by
  * the canonical NUL key, so we re-key here.
  */
 function writeConsentStore(gsdHome: string | undefined, store: ConsentStore): void {
   const filePath = consentStorePath(gsdHome);
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-
   const onDisk: { version: string; records: Record<string, ConsentRecord> } = {
     version: CONSENT_SCHEMA_VERSION,
     records: {},
   };
   for (const key of Object.keys(store.records)) {
-    const rec = store.records[key];
-    onDisk.records[diskKey(rec.projectRoot, rec.id)] = rec;
+    const record = store.records[key];
+    onDisk.records[diskKey(record.projectRoot, record.id)] = record;
   }
-  const content = JSON.stringify(onDisk, null, 2) + '\n';
-
-  const nonce = crypto.randomBytes(4).toString('hex');
-  const tmpPath = `${filePath}.tmp.${process.pid}-${nonce}`;
-  const fd = fs.openSync(tmpPath, 'wx'); // exclusive create — defeats a pre-planted symlink.
-  let primaryErr: Error | null = null;
-  try {
-    fs.writeFileSync(fd, content); // write-all loop — no short writes.
-    fs.fsyncSync(fd); // flush bytes to stable storage BEFORE the rename.
-  } catch (err) {
-    primaryErr = err instanceof Error ? err : new Error(String(err));
-  } finally {
-    let closeErr: Error | null = null;
-    try { fs.closeSync(fd); } catch (err) { closeErr = err instanceof Error ? err : new Error(String(err)); }
-    if (primaryErr !== null) {
-      try { fs.unlinkSync(tmpPath); } catch { /* best-effort — no orphan */ }
-      throw primaryErr;
-    }
-    if (closeErr !== null) {
-      try { fs.unlinkSync(tmpPath); } catch { /* best-effort — no orphan */ }
-      throw closeErr;
-    }
-  }
-  // WIN-1: retry the rename on transient Windows AV/indexer locks before giving up (writeLedger parity).
-  let renameErr: Error | null = null;
-  for (let attempt = 1; attempt <= RENAME_MAX_ATTEMPTS; attempt++) {
-    try {
-      fs.renameSync(tmpPath, filePath);
-      renameErr = null;
-      break;
-    } catch (err) {
-      renameErr = err instanceof Error ? err : new Error(String(err));
-      const code = (err as NodeJS.ErrnoException).code ?? '';
-      if (attempt < RENAME_MAX_ATTEMPTS && RENAME_RETRY_ERRNOS.has(code)) {
-        renameBackoff();
-        continue;
-      }
-      break;
-    }
-  }
-  if (renameErr !== null) {
-    try { fs.unlinkSync(tmpPath); } catch { /* best-effort */ }
-    throw renameErr;
-  }
-  fsyncContainingDir(filePath);
+  durableWriteFileSync(filePath, JSON.stringify(onDisk, null, 2) + '\n');
 }
 
 /**

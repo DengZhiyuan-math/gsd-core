@@ -98,3 +98,6 @@ atomicity across filesystem roots. A post-commit cleanup failure is returned in
 The broader `/gsd-surface` command uses the same candidate-first `applySurface`
 protocol, including nullable candidate state for reset. Settled status uses the
 surface lock and reconciles a crash-left journal before reporting artifacts.
+Durable file, rename, removal, and fsync mechanics are delegated to the shared
+policy-free Durable Filesystem Module; Surface retains all transaction, journal,
+ownership, lock, and recovery policy, and recovery is not a public API.

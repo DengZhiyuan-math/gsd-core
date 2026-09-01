@@ -32,7 +32,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { posixNormalize, retryRenameSync } from './shell-command-projection.cjs';
+import { posixNormalize } from './shell-command-projection.cjs';
+// eslint-disable-next-line @typescript-eslint/no-require-imports -- export= CommonJS leaf
+import durableFs = require('./durable-fs.cjs');
+const {
+  durableWriteFileSync,
+  fsyncFileSync,
+  fsyncDirectorySync,
+  durableRenameSync,
+  durableRemoveSync,
+  durableRemoveEmptyDirectorySync,
+} = durableFs;
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 import installProfiles = require('./install-profiles.cjs');
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -203,98 +213,19 @@ function exactFileState(filePath: string): ExactFileState {
   }
 }
 
-function fsyncDirectoryBestEffort(dirPath: string): void {
-  let fd: number | undefined;
-  try {
-    fd = fs.openSync(dirPath, 'r');
-    fs.fsyncSync(fd);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (!['EINVAL', 'ENOTSUP', 'EISDIR', 'EBADF', 'EPERM'].includes(code ?? '')) throw err;
-  } finally {
-    if (fd !== undefined) {
-      try { fs.closeSync(fd); } catch { /* already closed / best effort */ }
-    }
-  }
-}
-
-/** Ledger-strength single-file replacement: exclusive temp, file fsync,
- * rename, then parent-directory fsync. Never falls back to a direct write. */
-function durableWriteFileSync(filePath: string, bytes: string): void {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tempPath = path.join(
-    dir,
-    `.${path.basename(filePath)}.tmp-${process.pid}-${crypto.randomBytes(8).toString('hex')}`,
-  );
-  let fd: number | undefined;
-  try {
-    fd = fs.openSync(tempPath, 'wx', 0o600);
-    fs.writeFileSync(fd, bytes, 'utf8');
-    fs.fsyncSync(fd);
-    fs.closeSync(fd);
-    fd = undefined;
-    retryRenameSync(tempPath, filePath);
-    fsyncDirectoryBestEffort(dir);
-  } catch (err) {
-    if (fd !== undefined) {
-      try { fs.closeSync(fd); } catch { /* best effort */ }
-    }
-    try { fs.rmSync(tempPath, { force: true }); } catch { /* best effort */ }
-    throw err;
-  }
-}
-
-function durableRemoveFileSync(filePath: string): void {
-  try {
-    fs.unlinkSync(filePath);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-  }
-  fsyncDirectoryBestEffort(path.dirname(filePath));
-}
-
-function durableRemoveEntrySync(entryPath: string): void {
-  fs.rmSync(entryPath, { recursive: true, force: true });
-  fsyncDirectoryBestEffort(path.dirname(entryPath));
-}
-
-function durableRemoveEmptyDirectorySync(dirPath: string): void {
-  try {
-    fs.rmdirSync(dirPath);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-  }
-  fsyncDirectoryBestEffort(path.dirname(dirPath));
-}
-
-function durableRenameSync(fromPath: string, toPath: string): void {
-  retryRenameSync(fromPath, toPath);
-  fsyncDirectoryBestEffort(path.dirname(fromPath));
-  if (path.dirname(toPath) !== path.dirname(fromPath)) {
-    fsyncDirectoryBestEffort(path.dirname(toPath));
-  }
-}
-
 function fsyncTreeBestEffort(entryPath: string): void {
   const stat = fs.lstatSync(entryPath);
   if (stat.isSymbolicLink()) {
-    fsyncDirectoryBestEffort(path.dirname(entryPath));
+    fsyncDirectorySync(path.dirname(entryPath));
     return;
   }
   if (stat.isFile()) {
-    let fd: number | undefined;
-    try {
-      fd = fs.openSync(entryPath, 'r');
-      fs.fsyncSync(fd);
-    } finally {
-      if (fd !== undefined) fs.closeSync(fd);
-    }
+    fsyncFileSync(entryPath);
     return;
   }
   if (!stat.isDirectory()) return;
   for (const entry of fs.readdirSync(entryPath)) fsyncTreeBestEffort(path.join(entryPath, entry));
-  fsyncDirectoryBestEffort(entryPath);
+  fsyncDirectorySync(entryPath);
 }
 
 function digestEntry(entryPath: string): string | null {
@@ -376,7 +307,7 @@ function readSurface(runtimeConfigDir: string): SurfaceState | null {
  * Write the surface state atomically via the platform seam (mkdir + tmp+rename).
  */
 function writeSurface(runtimeConfigDir: string, surfaceState: SurfaceState): void {
-  durableWriteFileSync(path.join(runtimeConfigDir, SURFACE_FILE_NAME), surfaceBytes(surfaceState));
+  durableWriteFileSync(path.join(runtimeConfigDir, SURFACE_FILE_NAME), surfaceBytes(surfaceState), { mode: 0o600 });
 }
 
 // ---------------------------------------------------------------------------
@@ -669,7 +600,7 @@ function copyEntryForPromotion(source: string, stage: string): void {
   fs.rmSync(stage, { recursive: true, force: true });
   fs.cpSync(source, stage, { recursive: true, dereference: false, preserveTimestamps: true });
   fsyncTreeBestEffort(stage);
-  fsyncDirectoryBestEffort(path.dirname(stage));
+  fsyncDirectorySync(path.dirname(stage));
 }
 
 function buildSurfaceJournal(
@@ -727,7 +658,7 @@ function buildSurfaceJournal(
       fs.mkdirSync(gateDir, { recursive: true });
       const stage = path.join(gateDir, `.gsd-surface-stage-${transactionId}-gate`);
       const backup = path.join(gateDir, `.gsd-surface-backup-${transactionId}-gate`);
-      durableWriteFileSync(stage, gateParticipant.newBytes);
+      durableWriteFileSync(stage, gateParticipant.newBytes, { mode: 0o600 });
       gate = {
         target: gateParticipant.path,
         stage,
@@ -761,6 +692,7 @@ function writeSurfaceJournal(runtimeConfigDir: string, journal: SurfaceJournal):
   durableWriteFileSync(
     path.join(runtimeConfigDir, SURFACE_JOURNAL_FILE_NAME),
     JSON.stringify(journal, null, 2) + '\n',
+    { mode: 0o600 },
   );
 }
 
@@ -804,7 +736,7 @@ function removeCustody(journal: SurfaceJournal, runtimeConfigDir: string): void 
     fs.rmSync(journal.gate.backup, { recursive: true, force: true });
   }
   fs.rmSync(path.join(runtimeConfigDir, SURFACE_JOURNAL_FILE_NAME), { force: true });
-  fsyncDirectoryBestEffort(runtimeConfigDir);
+  fsyncDirectorySync(runtimeConfigDir);
 }
 
 function restoreOldParticipants(journal: SurfaceJournal): void {
@@ -818,14 +750,14 @@ function restoreOldParticipants(journal: SurfaceJournal): void {
         if (targetDigest === operation.oldDigest) {
           // Already restored.
         } else if (backupDigest === operation.oldDigest) {
-          durableRemoveEntrySync(operation.target);
+          durableRemoveSync(operation.target, { recursive: true, force: true });
           fs.mkdirSync(operation.root, { recursive: true });
           durableRenameSync(operation.backup, operation.target);
         } else {
           throw new Error('old backup is missing or changed');
         }
       } else if (targetDigest === operation.newDigest || targetDigest === null) {
-        durableRemoveEntrySync(operation.target);
+        durableRemoveSync(operation.target, { recursive: true, force: true });
       } else {
         throw new Error('target changed externally');
       }
@@ -842,11 +774,11 @@ function restoreOldParticipants(journal: SurfaceJournal): void {
       if (gate.oldExists) {
         if (targetHash !== gate.oldDigest) {
           if (backupHash !== gate.oldDigest) throw new Error('old config backup is missing or changed');
-          durableRemoveFileSync(gate.target);
+          durableRemoveSync(gate.target, { force: true });
           durableRenameSync(gate.backup, gate.target);
         }
       } else if (targetHash === gate.newDigest || targetHash === null) {
-        durableRemoveFileSync(gate.target);
+        durableRemoveSync(gate.target, { force: true });
       } else {
         throw new Error('config changed externally');
       }
@@ -875,7 +807,7 @@ function finishNewParticipants(journal: SurfaceJournal): void {
         fs.mkdirSync(operation.root, { recursive: true });
         durableRenameSync(operation.stage, operation.target);
       } else if (targetDigest !== null) {
-        if (targetDigest === operation.oldDigest) durableRemoveEntrySync(operation.target);
+        if (targetDigest === operation.oldDigest) durableRemoveSync(operation.target, { recursive: true, force: true });
         else throw new Error('target changed externally');
       }
     } catch (err) {
@@ -979,9 +911,9 @@ function executeSurfaceJournal(runtimeConfigDir: string, journal: SurfaceJournal
       writeSurfaceJournal(runtimeConfigDir, journal);
     } else {
       if (journal.newSurface.exists) {
-        durableWriteFileSync(path.join(runtimeConfigDir, SURFACE_FILE_NAME), journal.newSurface.bytes);
+        durableWriteFileSync(path.join(runtimeConfigDir, SURFACE_FILE_NAME), journal.newSurface.bytes, { mode: 0o600 });
       } else {
-        durableRemoveFileSync(path.join(runtimeConfigDir, SURFACE_FILE_NAME));
+        durableRemoveSync(path.join(runtimeConfigDir, SURFACE_FILE_NAME), { force: true });
       }
     }
   } catch (err) {
@@ -1424,7 +1356,6 @@ export = {
   listSurface,
   listSettledSurface,
   withSurfaceMutationLock,
-  reconcileSurfaceTransaction,
   // Exported for testing and for callers that need stand-alone pruning
   pruneSkillDirs,
   _syncGsdDir,

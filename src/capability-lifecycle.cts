@@ -83,10 +83,13 @@ const lockMod = require('./capability-lock.cjs') as {
   _setLockProbes: (probes: Partial<{ isPidAlive: (pid: number) => boolean; getProcessStartTime: (pid: number) => string | null }>) => void;
   _resetLockProbes: () => void;
 };
-const { platformWriteSync, retryRenameSync } = require('./shell-command-projection.cjs') as {
+const { platformWriteSync } = require('./shell-command-projection.cjs') as {
   platformWriteSync: (filePath: string, content: string) => void;
-  retryRenameSync: (fromPath: string, toPath: string) => void;
 };
+const durableFs = require('./durable-fs.cjs') as {
+  durableRenameSync: (fromPath: string, toPath: string) => void;
+};
+const { durableRenameSync } = durableFs;
 // #1463: numeric major.minor.patch comparison for the outdated check (the SAME compare the resolver
 // and capability list use). -1 (a<b), 0 (equal), 1 (a>b).
 const semverMod = require('./semver-compare.cjs') as {
@@ -244,37 +247,6 @@ function capDataDir(runtimeDir: string, id: string): string {
   return path.join(runtimeDir, '.gsd', 'capability-data', id);
 }
 
-/** Errnos from a directory fsync that are tolerated (platforms/filesystems disallowing dir fsync). */
-const DIR_FSYNC_TOLERATED_ERRNOS = new Set(['EISDIR', 'EPERM', 'EINVAL', 'EBADF']);
-
-/**
- * fsync a DIRECTORY so a rename inside it is durable across a power loss (DUR-2/DUR-3). Some
- * platforms/filesystems disallow fsync on a directory fd (EISDIR/EPERM/EINVAL/EBADF) — those are
- * tolerated (best-effort, swallowed). Finding 4: any OTHER errno (e.g. EIO — a real storage error)
- * is RETHROWN as a clear durability-uncertain error rather than silently swallowed; the rename may
- * already be visible, so the caller must NOT claim success when durability could not be confirmed.
- * The directory fd is always closed (finally).
- */
-function fsyncDir(dirPath: string): void {
-  let fd: number | null = null;
-  try {
-    fd = fs.openSync(dirPath, 'r');
-    fs.fsyncSync(fd);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    // openSync itself failing (e.g. dir vanished) is also non-fatal best-effort UNLESS it's a real
-    // storage error; treat tolerated errnos (and a missing code) as best-effort, rethrow the rest.
-    if (code !== undefined && !DIR_FSYNC_TOLERATED_ERRNOS.has(code)) {
-      throw new Error(
-        `Directory fsync of "${dirPath}" failed (${code}); durability of the preceding rename ` +
-        `could NOT be confirmed: ${(err as Error).message}`,
-      );
-    }
-    /* tolerated errno (or no code) — best-effort: a missing dir-fsync only weakens durability */
-  } finally {
-    if (fd !== null) { try { fs.closeSync(fd); } catch { /* best-effort */ } }
-  }
-}
 
 /**
  * Build a collision-resistant backup-dir name for `id` (CONC-3). Two processes upgrading the same
@@ -556,23 +528,17 @@ function promoteStagingToFinal(
       ? path.join(parent, backupName)
       // CONC-3: a random nonce in the unnamed-branch backup name prevents same-ms cross-process collision.
       : path.join(parent, newBackupName(path.basename(finalDir)));
-    retryRenameSync(finalDir, backupDir);
-    // DUR-3: fsync the parent dir so the old→backup rename is durable BEFORE the second rename —
-    // a crash here must not lose the backup (the only recovery path for reconcile).
-    fsyncDir(parent);
+    durableRenameSync(finalDir, backupDir);
     try {
-      retryRenameSync(stagingDir, finalDir);
+      durableRenameSync(stagingDir, finalDir);
     } catch (err) {
-      try { retryRenameSync(backupDir, finalDir); } catch { /* best-effort restore */ }
+      try { durableRenameSync(backupDir, finalDir); } catch { /* best-effort restore */ }
       throw err;
     }
-    // DUR-3: fsync the parent dir again so the staging→final rename is durable too.
-    fsyncDir(parent);
     return { backupDir };
   }
   fs.mkdirSync(parent, { recursive: true });
-  retryRenameSync(stagingDir, finalDir);
-  fsyncDir(parent); // DUR-3: durable fresh-install promotion.
+  durableRenameSync(stagingDir, finalDir);
   return { backupDir: null };
 }
 
@@ -1655,9 +1621,8 @@ function reconcileCapabilities(opts: { runtimeDir: string; scope?: 'global' | 'p
               //   - crash after step (a): backup still present + `_pending` still references it → retry.
               //   - crash after step (b): old bundle live at finalDir; only the aside copy leaks → swept.
               const discard = `${finalDir}.discard-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
-              if (fs.existsSync(finalDir)) retryRenameSync(finalDir, discard); // (a) set the new dir aside
-              retryRenameSync(backupDir, finalDir);                            // (b) restore the old bundle
-              fsyncDir(root);                                                // make the restore durable
+              if (fs.existsSync(finalDir)) durableRenameSync(finalDir, discard); // (a) set the new dir aside
+              durableRenameSync(backupDir, finalDir);                            // (b) restore the old bundle
               try { fs.rmSync(discard, { recursive: true, force: true }); } catch { /* swept later */ }
               restored = true;
             } catch {

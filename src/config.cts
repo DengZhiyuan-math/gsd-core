@@ -701,30 +701,47 @@ function setConfigValues(
   const configPath = path.join(planningDir(cwd), 'config.json');
 
   return withPlanningLock(cwd, () => {
-    // Load existing config or start with empty object
-    let config: Record<string, unknown> = {};
+    let oldBytes: string | null = null;
     try {
       if (fs.existsSync(configPath)) {
-        config = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as Record<string, unknown>;
+        oldBytes = fs.readFileSync(configPath, 'utf-8');
       }
     } catch (err) {
       error('Failed to read config.json: ' + (err as Error).message, ERROR_REASON.CONFIG_PARSE_FAILED);
     }
 
-    const results: SetConfigValueResult[] = [];
-    for (const entry of entries) {
-      const previousValue = _setNestedValue(config, entry.keyPath, entry.value);
-      results.push({ updated: true, key: entry.keyPath, value: entry.value, previousValue });
-    }
+    const candidate = (() => {
+      try {
+        return transformConfigValues(oldBytes, entries);
+      } catch (err) {
+        error('Failed to read config.json: ' + (err as Error).message, ERROR_REASON.CONFIG_PARSE_FAILED);
+        throw err;
+      }
+    })();
 
-    // Write back once for all entries
     try {
-      platformWriteSync(configPath, JSON.stringify(config, null, 2));
-      return { updated: true, results };
+      platformWriteSync(configPath, candidate.bytes);
+      return { updated: true, results: candidate.results };
     } catch (err) {
       error('Failed to write config.json: ' + (err as Error).message);
     }
   }) as { updated: boolean; results: SetConfigValueResult[] };
+}
+
+function transformConfigValues(
+  oldBytes: string | null,
+  entries: Array<{ keyPath: string; value: unknown }>,
+): { bytes: string; results: SetConfigValueResult[] } {
+  const config = oldBytes === null || oldBytes === ''
+    ? {}
+    : JSON.parse(oldBytes) as Record<string, unknown>;
+  const results = entries.map((entry) => ({
+    updated: true,
+    key: entry.keyPath,
+    value: entry.value,
+    previousValue: _setNestedValue(config, entry.keyPath, entry.value),
+  }));
+  return { bytes: JSON.stringify(config, null, 2), results };
 }
 
 /**
@@ -736,13 +753,7 @@ function renderConfigValuesCandidate(
   oldBytes: string | null,
   entries: Array<{ keyPath: string; value: unknown }>,
 ): string {
-  const config = oldBytes === null || oldBytes === ''
-    ? {}
-    : JSON.parse(oldBytes) as Record<string, unknown>;
-  for (const entry of entries) {
-    _setNestedValue(config, entry.keyPath, entry.value);
-  }
-  return JSON.stringify(config, null, 2);
+  return transformConfigValues(oldBytes, entries).bytes;
 }
 
 /**

@@ -19,6 +19,7 @@ const { loadSkillsManifest, writeActiveProfile, resolveProfile } = require('../g
 const { resolveRuntimeArtifactLayout, resolveRuntimeArtifactLayoutForInstall } = require('../gsd-core/bin/lib/runtime-artifact-layout.cjs');
 const { CLUSTERS, allClusteredSkills } = require('../gsd-core/bin/lib/clusters.cjs');
 const { createTempDir, cleanup, sandboxHome } = require('./helpers.cjs');
+const surfaceTransactionFixture = require('./helpers/surface-transaction-fixture.cjs');
 
 const REAL_COMMANDS_DIR = path.join(__dirname, '..', 'commands', 'gsd');
 
@@ -780,75 +781,74 @@ describe('applySurface', () => {
     assert.equal(fs.readFileSync(path.join(dest, 'gsd-alpha.md'), 'utf8'), 'new alpha\n');
   });
 
-  for (const crashCase of [
-    { boundary: 'after-promotion', expectedBody: 'old alpha\n', expectedDisabled: [] },
-    { boundary: 'after-surface-rename', expectedBody: 'new alpha\n', expectedDisabled: ['ui'] },
-    { boundary: 'state-neutral-before-complete', expectedBody: 'old alpha\n', expectedDisabled: [] },
-    { boundary: 'state-neutral-after-complete', expectedBody: 'new alpha\n', expectedDisabled: [] },
-  ]) {
-    test(`#4132: SIGKILL ${crashCase.boundary} reconciles to the committed side`, (t) => {
-      const root = createTempDir(`gsd-surface-crash-${crashCase.boundary}-`);
-      t.after(() => cleanup(root));
-      const commandsDir = path.join(root, 'commands');
-      const staged = path.join(root, 'staged');
-      fs.mkdirSync(commandsDir, { recursive: true });
-      fs.mkdirSync(staged);
-      fs.writeFileSync(path.join(commandsDir, 'gsd-alpha.md'), 'old alpha\n');
-      fs.writeFileSync(path.join(staged, 'alpha.md'), 'new alpha\n');
-      const oldState = { baseProfile: 'full', disabledClusters: [], explicitAdds: [], explicitRemoves: [] };
-      fs.writeFileSync(path.join(root, '.gsd-surface.json'), surfaceBytesForTest(oldState));
+  for (const mode of ['changing', 'neutral']) {
+    const events = surfaceTransactionFixture.EVENTS[mode];
+    const commitEvent = mode === 'changing'
+      ? 'surface:committed'
+      : 'transaction:completion-recorded';
+    const commitIndex = events.indexOf(commitEvent);
 
-      const child = spawnSync(process.execPath, [
-        path.join(__dirname, 'fixtures', 'surface-transaction-crash-child.cjs'),
-        root,
-        crashCase.boundary,
-      ], { timeout: 15_000 });
-      assert.equal(child.signal, 'SIGKILL', `child must be killed at ${crashCase.boundary}: ${child.stderr}`);
-      assert.ok(fs.existsSync(path.join(root, '.gsd-surface.pending.json')));
+    for (const event of events) {
+      test(`#4132 T09: SIGKILL ${mode} at ${event} recovers exact committed side`, (t) => {
+        if (process.platform === 'win32') {
+          t.skip('real SIGKILL transaction matrix is POSIX-only');
+          return;
+        }
+        const root = createTempDir(`gsd-surface-crash-${mode}-`);
+        const oracle = createTempDir(`gsd-surface-oracle-${mode}-`);
+        t.after(() => { cleanup(root); cleanup(oracle); });
+        surfaceTransactionFixture.setupFixture(root);
+        surfaceTransactionFixture.setupExpectedNewFixture(oracle, mode);
+        const exactOld = surfaceTransactionFixture.snapshotSettled(root);
+        const exactNew = surfaceTransactionFixture.snapshotSettled(oracle);
 
-      // The hardened lock only reclaims a dead holder once it is stale. Age the
-      // crashed child's lock without changing its recorded owner identity.
-      const lockPath = path.join(root, '.gsd-surface.lock');
-      const stale = new Date(Date.now() - 120_000);
-      const lockBody = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-      lockBody.ts = stale.getTime();
-      fs.writeFileSync(lockPath, JSON.stringify(lockBody));
-      fs.utimesSync(lockPath, stale, stale);
+        const child = spawnSync(process.execPath, [
+          path.join(__dirname, 'fixtures', 'surface-transaction-crash-child.cjs'),
+          root,
+          mode,
+          event,
+        ], { timeout: 15_000 });
+        assert.equal(child.signal, 'SIGKILL', `child must be killed at ${event}: ${child.stderr}`);
+        assert.equal(
+          fs.readFileSync(path.join(root, '.surface-crash-event'), 'utf8').trim(),
+          event,
+          'child must report the selected semantic boundary before SIGKILL',
+        );
 
-      const recoveryLayout = {
-        runtime: 'claude', configDir: root, scope: 'local', kinds: [
-          { kind: 'commands', destSubpath: 'commands', prefix: 'gsd-', stage: () => { throw new Error('stop after recovery'); } },
-        ],
-      };
-      assert.throws(
-        () => applySurface(root, recoveryLayout, new Map([['alpha', []]])),
-        /stop after recovery/,
-      );
+        const lockPath = path.join(root, '.gsd-surface.lock');
+        const stale = new Date(Date.now() - 120_000);
+        const lockBody = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+        lockBody.ts = stale.getTime();
+        fs.writeFileSync(lockPath, JSON.stringify(lockBody));
+        fs.utimesSync(lockPath, stale, stale);
 
-      assert.equal(fs.readFileSync(path.join(commandsDir, 'gsd-alpha.md'), 'utf8'), crashCase.expectedBody);
-      assert.deepEqual(readSurface(root).disabledClusters, crashCase.expectedDisabled);
-      assert.ok(!fs.existsSync(path.join(root, '.gsd-surface.pending.json')));
-      assert.ok(!fs.readdirSync(root).some((name) => name.startsWith('.gsd-surface-stage-') || name.startsWith('.gsd-surface-backup-')));
-    });
+        listSettledSurface(
+          root,
+          surfaceTransactionFixture.layoutFor(root),
+          surfaceTransactionFixture.manifestForFixture(),
+          undefined,
+          undefined,
+          surfaceTransactionFixture.gatePath(root),
+        );
+
+        const expected = events.indexOf(event) >= commitIndex ? exactNew : exactOld;
+        assert.deepEqual(surfaceTransactionFixture.snapshotSettled(root), expected);
+        assert.deepEqual(surfaceTransactionFixture.custodyPaths(root), []);
+      });
+    }
   }
 
   test('#4132: recovery preserves custody when surface bytes match neither recorded side', (t) => {
     const root = createTempDir('gsd-surface-recovery-conflict-');
     t.after(() => cleanup(root));
-    const commandsDir = path.join(root, 'commands');
-    const staged = path.join(root, 'staged');
-    fs.mkdirSync(commandsDir, { recursive: true });
-    fs.mkdirSync(staged);
-    fs.writeFileSync(path.join(commandsDir, 'gsd-alpha.md'), 'old alpha\n');
-    fs.writeFileSync(path.join(staged, 'alpha.md'), 'new alpha\n');
-    const oldState = { baseProfile: 'full', disabledClusters: [], explicitAdds: [], explicitRemoves: [] };
+    surfaceTransactionFixture.setupFixture(root);
     const surfacePath = path.join(root, '.gsd-surface.json');
-    fs.writeFileSync(surfacePath, surfaceBytesForTest(oldState));
 
     const child = spawnSync(process.execPath, [
       path.join(__dirname, 'fixtures', 'surface-transaction-crash-child.cjs'),
       root,
-      'after-promotion',
+      'changing',
+      'gate:new-promoted',
     ], { timeout: 15_000 });
     assert.equal(child.signal, 'SIGKILL');
     const journalPath = path.join(root, '.gsd-surface.pending.json');
@@ -863,13 +863,16 @@ describe('applySurface', () => {
     fs.writeFileSync(lockPath, JSON.stringify(lockBody));
     fs.utimesSync(lockPath, stale, stale);
 
-    const layout = {
-      runtime: 'claude', configDir: root, scope: 'local', kinds: [
-        { kind: 'commands', destSubpath: 'commands', prefix: 'gsd-', stage: () => { throw new Error('must not stage during conflict'); } },
-      ],
-    };
+    const layout = surfaceTransactionFixture.layoutFor(root);
     assert.throws(
-      () => applySurface(root, layout, new Map([['alpha', []]])),
+      () => applySurface(
+        root,
+        layout,
+        surfaceTransactionFixture.manifestForFixture(),
+        undefined,
+        undefined,
+        surfaceTransactionFixture.applyOptions(root, 'changing'),
+      ),
       /matches neither recorded old nor new bytes/,
     );
     assert.equal(fs.readFileSync(surfacePath, 'utf8'), externalSurface);

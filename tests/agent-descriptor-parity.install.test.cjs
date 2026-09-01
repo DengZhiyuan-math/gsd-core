@@ -96,6 +96,7 @@ const { cleanup, createTempDir, sandboxHome } = require('./helpers.cjs');
 
 const REPO_ROOT = path.join(__dirname, '..');
 const LIB_DIR = path.join(REPO_ROOT, 'gsd-core', 'bin', 'lib');
+const PACKAGE_AGENTS_DIR = path.join(REPO_ROOT, 'agents');
 
 const runtimeArtifactConversion = require(path.join(LIB_DIR, 'runtime-artifact-conversion.cjs'));
 const installModelOverrideResolver = require(path.join(LIB_DIR, 'install-model-override-resolver.cjs'));
@@ -328,11 +329,14 @@ function _stageWithModelOverride(runtime, overrideModel) {
 }
 
 function comparePipelines(runtime, scope, converterNameOverride) {
-  const { commandsGsd, agentsDir, root } = buildSourceTree(SAMPLE_AGENTS);
+  const { commandsGsd, root } = buildSourceTree(SAMPLE_AGENTS);
   const targetDir = buildTargetDir(commandsGsd);
   try {
     const ctx = { pathPrefix: `${targetDir}/`, attribution: undefined, targetDir };
-    const expected = computeExpectedOutput(runtime, agentsDir, ctx, converterNameOverride);
+    // Installer layouts deliberately ignore the compatibility marker above and
+    // freeze the executing package. Keep the independent oracle on that same
+    // authoritative input while still proving the marker cannot redirect it.
+    const expected = computeExpectedOutput(runtime, PACKAGE_AGENTS_DIR, ctx, converterNameOverride);
     const actual = runRealDescriptorPath(runtime, scope, targetDir, ctx);
     return { expected, actual };
   } finally {
@@ -375,14 +379,14 @@ for (const [runtime, scope] of RUNTIME_SCOPE_PAIRS) {
 // ---------------------------------------------------------------------------
 
 test('agent-descriptor-parity: H7 — a filename-only divergence fails the harness', (t) => {
-  const { commandsGsd, agentsDir, root } = buildSourceTree(SAMPLE_AGENTS);
+  const { commandsGsd, root } = buildSourceTree(SAMPLE_AGENTS);
   const targetDir = buildTargetDir(commandsGsd);
   t.after(() => {
     cleanup(root);
     cleanup(targetDir);
   });
   const ctx = { pathPrefix: `${targetDir}/`, attribution: undefined, targetDir };
-  const expected = computeExpectedOutput('claude', agentsDir, ctx);
+  const expected = computeExpectedOutput('claude', PACKAGE_AGENTS_DIR, ctx);
   const actual = runRealDescriptorPath('claude', 'global', targetDir, ctx);
   // Deliberately rename one actual-side entry — same bytes, different name.
   const [firstName, firstContent] = [...actual.entries()][0];
@@ -408,14 +412,14 @@ test('agent-descriptor-parity: H8 — a deliberately-wrong (but real, allowliste
   // still uses hermes's real (correct) converter, so this proves: IF
   // capability.json ever regressed to the wrong name, THIS harness's H row
   // for hermes would go red exactly like this.
-  const { commandsGsd, agentsDir, root } = buildSourceTree(SAMPLE_AGENTS);
+  const { commandsGsd, root } = buildSourceTree(SAMPLE_AGENTS);
   const targetDir = buildTargetDir(commandsGsd);
   t.after(() => {
     cleanup(root);
     cleanup(targetDir);
   });
   const ctx = { pathPrefix: `${targetDir}/`, attribution: undefined, targetDir };
-  const wrongExpected = computeExpectedOutput('hermes', agentsDir, ctx, 'convertClaudeAgentToCodexAgent');
+  const wrongExpected = computeExpectedOutput('hermes', PACKAGE_AGENTS_DIR, ctx, 'convertClaudeAgentToCodexAgent');
   const realActual = runRealDescriptorPath('hermes', 'global', targetDir, ctx);
   let threw = false;
   let observedDiff = null;
@@ -426,7 +430,7 @@ test('agent-descriptor-parity: H8 — a deliberately-wrong (but real, allowliste
     observedDiff = err.message;
   }
   assert.equal(threw, true, 'H8 FAILED: the harness did not go red for a deliberately-wrong expected converter');
-  assert.match(observedDiff, /content diverged for gsd-(planner|plan-checker)\.md/, 'expected the content-diverged assertion to name the mismatched file');
+  assert.match(observedDiff, /content diverged for gsd-[\w-]+\.md/, 'expected the content-diverged assertion to name the mismatched file');
   // Verbatim red-proof output for the record (see CHANGES report):
   console.log(`H8 red-proof observed: ${observedDiff}`);
 });

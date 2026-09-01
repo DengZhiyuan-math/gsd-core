@@ -10926,13 +10926,6 @@ function install(isGlobal, runtime = DEFAULT_RUNTIME, options = {}) {
   if (_isSkillsRuntime) {
     // Layout-driven install for skills-based runtimes (full and minimal modes)
     const scope = _installScopeId;
-    // Refresh the installation-owned Runtime Surface input before the adapter
-    // resolves its layout. On upgrades this prevents a complete but older
-    // installed corpus from winning over the executing package. The engine
-    // still provisions for direct callers; this full-installer seam closes the
-    // old-version window before provider selection occurs.
-    const _preInstallLayout = resolveRuntimeArtifactLayoutForInstall(runtime, targetDir, scope);
-    provisionRuntimeSurfaceCorpus(_preInstallLayout, targetDir, scope);
     // #4132 S04: an upgrade must preserve and converge the already-committed
     // Runtime Surface selection, not reinstall the broader profile and leave
     // state claiming a narrower surface than the artifacts on disk. The

@@ -138,7 +138,7 @@ interface SourceResolutionContext {
   runtimeConfigDir: string;
   scope: 'local' | 'global';
   required: Set<RuntimeSurfaceSourceClass>;
-  allowPackageSource: boolean;
+  authority: 'installer' | 'runtime' | 'compatible';
   provider?: RuntimeSurfaceSourceProvider;
 }
 
@@ -287,15 +287,23 @@ function packageProvider(required: ReadonlySet<RuntimeSurfaceSourceClass>): Runt
  * Provider mixing is forbidden: a skills+agents layout cannot take commands
  * from one package version and agents from another.
  */
-function resolveInstallSourceProvider(
+function resolveSourceProvider(
   runtimeConfigDir: string | undefined,
   requiredClasses: Iterable<RuntimeSurfaceSourceClass>,
   scope: 'local' | 'global' = 'global',
-  allowPackageSource = true,
+  authority: 'installer' | 'runtime' | 'compatible' = 'compatible',
 ): RuntimeSurfaceSourceProvider {
   const required = new Set(requiredClasses);
   if (required.size === 0) {
     return { kind: 'package', commandsRoot: '', agentsRoot: '' };
+  }
+
+  if (authority === 'installer') {
+    const packaged = packageProvider(required);
+    if (packaged) return packaged;
+    throw new Error(
+      `Executing package source is unavailable or incomplete for ${[...required].sort().join('+')}.`,
+    );
   }
 
   if (runtimeConfigDir && scope === 'global') {
@@ -315,7 +323,7 @@ function resolveInstallSourceProvider(
     if (marker && providerHasRequiredClasses(marker, required, true)) return marker;
   }
 
-  if (allowPackageSource) {
+  if (authority === 'compatible') {
     const packaged = packageProvider(required);
     if (packaged) return packaged;
   }
@@ -327,21 +335,21 @@ function resolveInstallSourceProvider(
 }
 
 function sourceRootFor(context: SourceResolutionContext, sourceClass: RuntimeSurfaceSourceClass): string {
-  context.provider ??= resolveInstallSourceProvider(
+  context.provider ??= resolveSourceProvider(
     context.runtimeConfigDir,
     context.required,
     context.scope,
-    context.allowPackageSource,
+    context.authority,
   );
   return sourceClass === 'commands' ? context.provider.commandsRoot : context.provider.agentsRoot;
 }
 
 function findInstallSourceRoot(runtimeConfigDir?: string): string {
-  return resolveInstallSourceProvider(runtimeConfigDir, ['commands']).commandsRoot;
+  return resolveSourceProvider(runtimeConfigDir, ['commands']).commandsRoot;
 }
 
 function findAgentsSourceRoot(runtimeConfigDir?: string): string {
-  return resolveInstallSourceProvider(runtimeConfigDir, ['agents']).agentsRoot;
+  return resolveSourceProvider(runtimeConfigDir, ['agents']).agentsRoot;
 }
 
 // ---------------------------------------------------------------------------
@@ -977,9 +985,9 @@ function resolveRuntimeArtifactLayoutInternal(
     runtimeConfigDir: configDir,
     scope,
     required,
-    allowPackageSource: freezePackageProvider || scope === 'local',
+    authority: freezePackageProvider ? 'installer' : scope === 'local' ? 'compatible' : 'runtime',
     provider: required.size > 0 && freezePackageProvider
-      ? resolveInstallSourceProvider(configDir, required, scope, true)
+      ? resolveSourceProvider(configDir, required, scope, 'installer')
       : undefined,
   };
   const kinds: ArtifactKind[] = entries.map((entry) => dispatchKindEntry(entry, runtime, configDir, scope, capabilityRegistry, sourceContext));
@@ -1270,4 +1278,4 @@ function resolveTriggerSurface(runtime: string, scopes: InstallScope[], opts: Tr
 }
 
 // getInstallExports removed in ADR-1508 / #1511 Phase 2 (last upward .cts→install.js dep).
-export = { resolveRuntimeArtifactLayout, resolveRuntimeArtifactLayoutForInstall, resolveRuntimeArtifactLayoutFromRegistry, resolveInstallSourceProvider, requiredRuntimeSurfaceSourceClasses, findInstallSourceRoot, findAgentsSourceRoot, resolveTriggerSurface, isNamespacedByDir, composeCommandFilename };
+export = { resolveRuntimeArtifactLayout, resolveRuntimeArtifactLayoutForInstall, resolveRuntimeArtifactLayoutFromRegistry, requiredRuntimeSurfaceSourceClasses, findInstallSourceRoot, findAgentsSourceRoot, resolveTriggerSurface, isNamespacedByDir, composeCommandFilename };
