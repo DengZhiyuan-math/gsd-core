@@ -390,7 +390,7 @@ function lockBodyToken(body: string): string | null {
  * The steal itself is atomic (rename-then-recreate, so only ONE racing process can rename the inode),
  * and the whole thing is a BOUNDED iterative loop.
  */
-function acquireLock(lockPath: string, opts?: { maxAttempts?: number; waitForFresh?: boolean }): LockHandle | null {
+function acquireLock(lockPath: string, opts?: { maxAttempts?: number; waitForFresh?: boolean; throwOnError?: boolean }): LockHandle | null {
   // A genuine failure here (EACCES/ENOSPC/EROFS) MUST surface immediately, matching the #1884
   // fix (0c43d853e / PR #3472) for withPlanningLock's identical shape. The prior
   // `catch { /* best-effort */ }` swallowed it, and the subsequent `fs.openSync(lockPath, 'wx')`
@@ -446,7 +446,10 @@ function acquireLock(lockPath: string, opts?: { maxAttempts?: number; waitForFre
     } catch (err) {
       // EEXIST → held (fall through to the steal decision). Any other error here is the create failing
       // for a real reason OR a write/close failure we already cleaned up → bail out.
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') return null;
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+        if (opts?.throwOnError) throw err;
+        return null;
+      }
     }
     // Held — decide whether to steal.
     let st: fs.Stats;

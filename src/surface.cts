@@ -31,7 +31,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { platformWriteSync, posixNormalize } from './shell-command-projection.cjs';
+import crypto from 'node:crypto';
+import { posixNormalize, retryRenameSync } from './shell-command-projection.cjs';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 import installProfiles = require('./install-profiles.cjs');
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -70,9 +71,14 @@ import runtimeArtifactConversion = require('./runtime-artifact-conversion.cjs');
 import runtimeArtifactInstallPlan = require('./runtime-artifact-install-plan.cjs');
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 import retiredArtifactCleanup = require('./retired-artifact-cleanup.cjs');
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+import capabilityLock = require('./capability-lock.cjs');
 const { assertDestWithinConfigHome } = runtimeArtifactInstallPlan;
 
 const SURFACE_FILE_NAME = '.gsd-surface.json';
+const SURFACE_JOURNAL_FILE_NAME = '.gsd-surface.pending.json';
+const SURFACE_LOCK_FILE_NAME = '.gsd-surface.lock';
+const HELD_SURFACE_LOCKS = new Set<string>();
 
 // ---------------------------------------------------------------------------
 // Types
@@ -110,6 +116,212 @@ interface ApplySurfaceOptions {
   resolveAttribution?: (runtime: string) => string | null | undefined;
   homedir?: () => string;
   platform?: string;
+  /** Candidate committed state. When present, artifacts are promoted first and
+   * this exact state is durably published last. Omitted means state-neutral
+   * re-materialization of the already committed selection. */
+  surfaceState?: SurfaceState | null;
+  gateParticipant?: {
+    path: string;
+    oldExists: boolean;
+    oldBytes: string;
+    newBytes: string;
+  };
+  gatePath?: string;
+  withGateLock?: <T>(fn: () => T) => T;
+  prepareGateParticipant?: () => NonNullable<ApplySurfaceOptions['gateParticipant']>;
+  expectedSurface?: { exists: boolean; bytes: string };
+}
+
+interface ExactFileState {
+  exists: boolean;
+  bytes: string;
+  sha256: string;
+}
+
+interface SurfaceEntryOperation {
+  root: string;
+  name: string;
+  target: string;
+  stage: string;
+  backup: string;
+  oldExists: boolean;
+  oldDigest: string | null;
+  newExists: boolean;
+  newDigest: string | null;
+}
+
+interface SurfaceGateOperation {
+  target: string;
+  stage: string;
+  backup: string;
+  oldExists: boolean;
+  oldDigest: string | null;
+  newDigest: string;
+}
+
+interface SurfaceJournal {
+  version: 1;
+  transactionId: string;
+  phase: 'promoting' | 'complete';
+  oldSurface: ExactFileState;
+  newSurface: ExactFileState;
+  operations: SurfaceEntryOperation[];
+  createdRoots: string[];
+  gate?: SurfaceGateOperation;
+}
+
+interface StagedKind {
+  kind: ArtifactKind;
+  stagedDir: string;
+  destDir: string;
+}
+
+interface SurfaceApplyResult {
+  name: string;
+  skills: Set<string>;
+  agents: Set<string>;
+  warning?: string;
+}
+
+function sha256(content: string | Buffer): string {
+  return crypto.createHash('sha256').update(content).digest('hex');
+}
+
+function surfaceBytes(surfaceState: SurfaceState): string {
+  return JSON.stringify(surfaceState, null, 2) + '\n';
+}
+
+function exactFileState(filePath: string): ExactFileState {
+  try {
+    const bytes = fs.readFileSync(filePath, 'utf8');
+    return { exists: true, bytes, sha256: sha256(bytes) };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { exists: false, bytes: '', sha256: sha256('') };
+    }
+    throw err;
+  }
+}
+
+function fsyncDirectoryBestEffort(dirPath: string): void {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(dirPath, 'r');
+    fs.fsyncSync(fd);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (!['EINVAL', 'ENOTSUP', 'EISDIR', 'EBADF', 'EPERM'].includes(code ?? '')) throw err;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* already closed / best effort */ }
+    }
+  }
+}
+
+/** Ledger-strength single-file replacement: exclusive temp, file fsync,
+ * rename, then parent-directory fsync. Never falls back to a direct write. */
+function durableWriteFileSync(filePath: string, bytes: string): void {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tempPath = path.join(
+    dir,
+    `.${path.basename(filePath)}.tmp-${process.pid}-${crypto.randomBytes(8).toString('hex')}`,
+  );
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(tempPath, 'wx', 0o600);
+    fs.writeFileSync(fd, bytes, 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    retryRenameSync(tempPath, filePath);
+    fsyncDirectoryBestEffort(dir);
+  } catch (err) {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* best effort */ }
+    }
+    try { fs.rmSync(tempPath, { force: true }); } catch { /* best effort */ }
+    throw err;
+  }
+}
+
+function durableRemoveFileSync(filePath: string): void {
+  try {
+    fs.unlinkSync(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+  fsyncDirectoryBestEffort(path.dirname(filePath));
+}
+
+function durableRemoveEntrySync(entryPath: string): void {
+  fs.rmSync(entryPath, { recursive: true, force: true });
+  fsyncDirectoryBestEffort(path.dirname(entryPath));
+}
+
+function durableRemoveEmptyDirectorySync(dirPath: string): void {
+  try {
+    fs.rmdirSync(dirPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+  fsyncDirectoryBestEffort(path.dirname(dirPath));
+}
+
+function durableRenameSync(fromPath: string, toPath: string): void {
+  retryRenameSync(fromPath, toPath);
+  fsyncDirectoryBestEffort(path.dirname(fromPath));
+  if (path.dirname(toPath) !== path.dirname(fromPath)) {
+    fsyncDirectoryBestEffort(path.dirname(toPath));
+  }
+}
+
+function fsyncTreeBestEffort(entryPath: string): void {
+  const stat = fs.lstatSync(entryPath);
+  if (stat.isSymbolicLink()) {
+    fsyncDirectoryBestEffort(path.dirname(entryPath));
+    return;
+  }
+  if (stat.isFile()) {
+    let fd: number | undefined;
+    try {
+      fd = fs.openSync(entryPath, 'r');
+      fs.fsyncSync(fd);
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
+    return;
+  }
+  if (!stat.isDirectory()) return;
+  for (const entry of fs.readdirSync(entryPath)) fsyncTreeBestEffort(path.join(entryPath, entry));
+  fsyncDirectoryBestEffort(entryPath);
+}
+
+function digestEntry(entryPath: string): string | null {
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(entryPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw err;
+  }
+  if (stat.isSymbolicLink()) return `link:${fs.readlinkSync(entryPath)}`;
+  if (stat.isFile()) return `file:${stat.mode & 0o777}:${sha256(fs.readFileSync(entryPath))}`;
+  if (!stat.isDirectory()) return `other:${stat.mode & 0o777}:${stat.size}`;
+  const rows: string[] = [];
+  const walk = (dir: string, rel: string): void => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const child = path.join(dir, entry.name);
+      const childRel = path.posix.join(rel.replace(/\\/g, '/'), entry.name);
+      const childStat = fs.lstatSync(child);
+      if (childStat.isSymbolicLink()) rows.push(`${childRel}|link|${fs.readlinkSync(child)}`);
+      else if (childStat.isDirectory()) { rows.push(`${childRel}|dir|${childStat.mode & 0o777}`); walk(child, childRel); }
+      else if (childStat.isFile()) rows.push(`${childRel}|file|${childStat.mode & 0o777}|${sha256(fs.readFileSync(child))}`);
+      else rows.push(`${childRel}|other|${childStat.mode & 0o777}|${childStat.size}`);
+    }
+  };
+  walk(entryPath, '');
+  return `dir:${stat.mode & 0o777}:${sha256(rows.join('\n'))}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -164,7 +376,7 @@ function readSurface(runtimeConfigDir: string): SurfaceState | null {
  * Write the surface state atomically via the platform seam (mkdir + tmp+rename).
  */
 function writeSurface(runtimeConfigDir: string, surfaceState: SurfaceState): void {
-  platformWriteSync(path.join(runtimeConfigDir, SURFACE_FILE_NAME), JSON.stringify(surfaceState, null, 2) + '\n');
+  durableWriteFileSync(path.join(runtimeConfigDir, SURFACE_FILE_NAME), surfaceBytes(surfaceState));
 }
 
 // ---------------------------------------------------------------------------
@@ -235,7 +447,7 @@ function normalizeSkillManifest(runtimeConfigDir: string, manifest: Map<string, 
  *   - registry is threaded into resolveProfile so capability skills
  *     participate in the base skill set and their requires: chains expand.
  */
-function resolveSurface(runtimeConfigDir: string, manifest: Map<string, string[]> | object, clusterMap?: ClusterMap | Record<string, string[]>, registry?: { capabilityClusters?: Record<string, string[]>; profileMembership?: Record<string, { tier: string; profiles: string[] }> }): { name: string; skills: Set<string>; agents: Set<string> } {
+function resolveSurface(runtimeConfigDir: string, manifest: Map<string, string[]> | object, clusterMap?: ClusterMap | Record<string, string[]>, registry?: { capabilityClusters?: Record<string, string[]>; profileMembership?: Record<string, { tier: string; profiles: string[] }> }, surfaceOverride?: SurfaceState | null): { name: string; skills: Set<string>; agents: Set<string> } {
   // Merge capability clusters into the cluster map when registry is provided.
   // The ADR-857 phase 4a HARD gate guarantees that when a capId matches a CLUSTERS
   // key, the values are EQUAL — so the spread is idempotent for matching names.
@@ -269,7 +481,7 @@ function resolveSurface(runtimeConfigDir: string, manifest: Map<string, string[]
     cm = merged;
   }
   const skillManifest = normalizeSkillManifest(runtimeConfigDir, manifest);
-  const surface = readSurface(runtimeConfigDir);
+  const surface = surfaceOverride === undefined ? readSurface(runtimeConfigDir) : surfaceOverride;
 
   // Determine base profile name: from surface state or from .gsd-profile marker
   const baseProfileName = (surface && surface.baseProfile)
@@ -363,6 +575,442 @@ function resolveSurface(runtimeConfigDir: string, manifest: Map<string, string[]
   return { name, skills, agents };
 }
 
+function isExistingOwnedSkill(
+  destDir: string,
+  name: string,
+  prefix: string,
+  canonicalStems: ReadonlySet<string>,
+): boolean {
+  if (prefix === '') return canonicalStems.has(name);
+  if (!name.startsWith(prefix)) return false;
+  if (canonicalStems.has(name.slice(prefix.length))) return true;
+  const entryPath = path.join(destDir, name);
+  try {
+    const entryStat = fs.lstatSync(entryPath);
+    if (!entryStat.isDirectory() || entryStat.isSymbolicLink()) return false;
+    const markerPath = path.join(entryPath, CAPABILITY_SKILL_MARKER);
+    return fs.lstatSync(markerPath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function desiredEntriesForKind(stagedKind: StagedKind, runtime: string): Map<string, string> {
+  const desired = new Map<string, string>();
+  const { kind, stagedDir } = stagedKind;
+  if (!fs.existsSync(stagedDir)) return desired;
+
+  if (kind.kind === 'skills') {
+    for (const entry of fs.readdirSync(stagedDir, { withFileTypes: true })) {
+      if (entry.isDirectory() || entry.isSymbolicLink()) {
+        desired.set(entry.name, path.join(stagedDir, entry.name));
+      }
+    }
+    return desired;
+  }
+
+  const agentExt = runtimeArtifactConversion.agentFileExtensionFor(runtime);
+  const namespacedByDir = runtimeArtifactLayout.isNamespacedByDir(kind.kind, kind.destSubpath, kind.prefix);
+  for (const entry of fs.readdirSync(stagedDir, { withFileTypes: true })) {
+    if ((!entry.isFile() && !entry.isSymbolicLink()) || !entry.name.endsWith('.md')) continue;
+    const destName = agentExt && kind.kind === 'agents'
+      ? entry.name.replace(/\.md$/, agentExt)
+      : (kind.kind === 'agents' || namespacedByDir)
+        ? entry.name
+        : `${kind.prefix}${entry.name.slice(0, -3)}.md`;
+    desired.set(destName, path.join(stagedDir, entry.name));
+  }
+  return desired;
+}
+
+function existingOwnedEntryNames(
+  stagedKind: StagedKind,
+  desired: ReadonlyMap<string, string>,
+  manifest: Map<string, string[]>,
+): Set<string> {
+  const { kind, destDir } = stagedKind;
+  const owned = new Set<string>(desired.keys());
+  if (!fs.existsSync(destDir)) return owned;
+  const canonicalStems = new Set([...manifest.keys()].filter((name) => !name.startsWith('_calls_agents_')));
+
+  for (const entry of fs.readdirSync(destDir, { withFileTypes: true })) {
+    const name = entry.name;
+    if (kind.kind === 'skills') {
+      if (isExistingOwnedSkill(destDir, name, kind.prefix, canonicalStems)) {
+        owned.add(name);
+      } else if (
+        entry.isDirectory() &&
+        !entry.isSymbolicLink() &&
+        kind.prefix !== '' &&
+        name.startsWith(kind.prefix) &&
+        !desired.has(name)
+      ) {
+        // Preserve the pre-transaction ownership contract: a prefix match alone
+        // never authorizes deletion, and ambiguous user-created directories are
+        // surfaced to the operator instead of disappearing silently.
+        process.stderr.write(
+          `[gsd] Warning: ${name} matches GSD prefix '${kind.prefix}' but is not in the manifest — preserving (user-owned or unknown)\n`,
+        );
+      }
+      continue;
+    }
+    if (!name.endsWith('.md') && !(kind.kind === 'agents' && name.endsWith('.agent.md'))) continue;
+    const namespacedByDir = runtimeArtifactLayout.isNamespacedByDir(kind.kind, kind.destSubpath, kind.prefix);
+    if (kind.kind === 'agents') {
+      if (manifest.size > 0 && name.startsWith('gsd-')) owned.add(name);
+    } else if (kind.kind === 'commands') {
+      if (namespacedByDir || (kind.prefix && name.startsWith(kind.prefix))) owned.add(name);
+    }
+  }
+  return owned;
+}
+
+function copyEntryForPromotion(source: string, stage: string): void {
+  fs.rmSync(stage, { recursive: true, force: true });
+  fs.cpSync(source, stage, { recursive: true, dereference: false, preserveTimestamps: true });
+  fsyncTreeBestEffort(stage);
+  fsyncDirectoryBestEffort(path.dirname(stage));
+}
+
+function buildSurfaceJournal(
+  runtimeConfigDir: string,
+  layout: Layout,
+  stagedKinds: StagedKind[],
+  manifest: Map<string, string[]>,
+  candidateSurface: SurfaceState | null | undefined,
+  gateParticipant?: ApplySurfaceOptions['gateParticipant'],
+): SurfaceJournal {
+  const transactionId = `${process.pid}-${Date.now()}-${crypto.randomBytes(8).toString('hex')}`;
+  const surfacePath = path.join(runtimeConfigDir, SURFACE_FILE_NAME);
+  const oldSurface = exactFileState(surfacePath);
+  const candidateBytes = candidateSurface && surfaceBytes(candidateSurface);
+  const newSurface: ExactFileState = candidateSurface === undefined
+    ? oldSurface
+    : candidateSurface === null
+      ? { exists: false, bytes: '', sha256: sha256('') }
+      : { exists: true, bytes: candidateBytes as string, sha256: sha256(candidateBytes as string) };
+  const operations: SurfaceEntryOperation[] = [];
+  const createdRoots = new Set<string>();
+  let operationIndex = 0;
+
+  try {
+    for (const stagedKind of stagedKinds) {
+      const desired = desiredEntriesForKind(stagedKind, layout.runtime);
+      const ownedNames = existingOwnedEntryNames(stagedKind, desired, manifest);
+      if (!fs.existsSync(stagedKind.destDir)) createdRoots.add(stagedKind.destDir);
+      for (const name of [...ownedNames].sort()) {
+        if (name !== path.basename(name)) throw new Error(`surface entry name is not confined: ${name}`);
+        const target = path.join(stagedKind.destDir, name);
+        const siblingDir = path.dirname(stagedKind.destDir);
+        const stage = path.join(siblingDir, `.gsd-surface-stage-${transactionId}-${operationIndex}`);
+        const backup = path.join(siblingDir, `.gsd-surface-backup-${transactionId}-${operationIndex}`);
+        operationIndex++;
+        const source = desired.get(name);
+        if (source) copyEntryForPromotion(source, stage);
+        operations.push({
+          root: stagedKind.destDir,
+          name,
+          target,
+          stage,
+          backup,
+          oldExists: digestEntry(target) !== null,
+          oldDigest: digestEntry(target),
+          newExists: source !== undefined,
+          newDigest: source ? digestEntry(stage) : null,
+        });
+      }
+    }
+
+    let gate: SurfaceGateOperation | undefined;
+    if (gateParticipant) {
+      const gateDir = path.dirname(gateParticipant.path);
+      fs.mkdirSync(gateDir, { recursive: true });
+      const stage = path.join(gateDir, `.gsd-surface-stage-${transactionId}-gate`);
+      const backup = path.join(gateDir, `.gsd-surface-backup-${transactionId}-gate`);
+      durableWriteFileSync(stage, gateParticipant.newBytes);
+      gate = {
+        target: gateParticipant.path,
+        stage,
+        backup,
+        oldExists: gateParticipant.oldExists,
+        oldDigest: gateParticipant.oldExists ? sha256(gateParticipant.oldBytes) : null,
+        newDigest: sha256(gateParticipant.newBytes),
+      };
+    }
+
+    return {
+      version: 1,
+      transactionId,
+      phase: 'promoting',
+      oldSurface,
+      newSurface,
+      operations,
+      createdRoots: [...createdRoots],
+      ...(gate ? { gate } : {}),
+    };
+  } catch (err) {
+    for (const operation of operations) {
+      try { fs.rmSync(operation.stage, { recursive: true, force: true }); } catch { /* best effort */ }
+      try { fs.rmSync(operation.backup, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+    throw err;
+  }
+}
+
+function writeSurfaceJournal(runtimeConfigDir: string, journal: SurfaceJournal): void {
+  durableWriteFileSync(
+    path.join(runtimeConfigDir, SURFACE_JOURNAL_FILE_NAME),
+    JSON.stringify(journal, null, 2) + '\n',
+  );
+}
+
+function assertOperationConfined(operation: SurfaceEntryOperation, transactionId: string, allowedRoots: ReadonlySet<string>): void {
+  const root = path.resolve(operation.root);
+  if (!allowedRoots.has(root)) throw new Error(`surface recovery refused unknown destination root: ${root}`);
+  if (operation.name !== path.basename(operation.name)) throw new Error('surface recovery refused unconfined entry name');
+  if (path.resolve(operation.target) !== path.resolve(root, operation.name)) throw new Error('surface recovery refused mismatched target path');
+  const sibling = path.dirname(root);
+  if (path.dirname(path.resolve(operation.stage)) !== sibling || !path.basename(operation.stage).startsWith(`.gsd-surface-stage-${transactionId}-`)) {
+    throw new Error('surface recovery refused unconfined stage path');
+  }
+  if (path.dirname(path.resolve(operation.backup)) !== sibling || !path.basename(operation.backup).startsWith(`.gsd-surface-backup-${transactionId}-`)) {
+    throw new Error('surface recovery refused unconfined backup path');
+  }
+}
+
+function promoteOperation(operation: SurfaceEntryOperation): void {
+  if (digestEntry(operation.target) !== operation.oldDigest) {
+    throw new Error(`surface transaction conflict at ${operation.target}`);
+  }
+  fs.mkdirSync(operation.root, { recursive: true });
+  if (operation.oldExists) durableRenameSync(operation.target, operation.backup);
+  if (operation.newExists) durableRenameSync(operation.stage, operation.target);
+}
+
+function promoteGate(gate: SurfaceGateOperation): void {
+  const current = fs.existsSync(gate.target) ? sha256(fs.readFileSync(gate.target)) : null;
+  if (current !== gate.oldDigest) throw new Error(`surface transaction conflict at ${gate.target}`);
+  if (gate.oldExists) durableRenameSync(gate.target, gate.backup);
+  durableRenameSync(gate.stage, gate.target);
+}
+
+function removeCustody(journal: SurfaceJournal, runtimeConfigDir: string): void {
+  for (const operation of journal.operations) {
+    fs.rmSync(operation.stage, { recursive: true, force: true });
+    fs.rmSync(operation.backup, { recursive: true, force: true });
+  }
+  if (journal.gate) {
+    fs.rmSync(journal.gate.stage, { recursive: true, force: true });
+    fs.rmSync(journal.gate.backup, { recursive: true, force: true });
+  }
+  fs.rmSync(path.join(runtimeConfigDir, SURFACE_JOURNAL_FILE_NAME), { force: true });
+  fsyncDirectoryBestEffort(runtimeConfigDir);
+}
+
+function restoreOldParticipants(journal: SurfaceJournal): void {
+  const failures: string[] = [];
+  const all = [...journal.operations].reverse();
+  for (const operation of all) {
+    try {
+      const targetDigest = digestEntry(operation.target);
+      const backupDigest = digestEntry(operation.backup);
+      if (operation.oldExists) {
+        if (targetDigest === operation.oldDigest) {
+          // Already restored.
+        } else if (backupDigest === operation.oldDigest) {
+          durableRemoveEntrySync(operation.target);
+          fs.mkdirSync(operation.root, { recursive: true });
+          durableRenameSync(operation.backup, operation.target);
+        } else {
+          throw new Error('old backup is missing or changed');
+        }
+      } else if (targetDigest === operation.newDigest || targetDigest === null) {
+        durableRemoveEntrySync(operation.target);
+      } else {
+        throw new Error('target changed externally');
+      }
+    } catch (err) {
+      failures.push(`${operation.target}: ${(err as Error).message}`);
+    }
+  }
+
+  if (journal.gate) {
+    const gate = journal.gate;
+    try {
+      const targetHash = fs.existsSync(gate.target) ? sha256(fs.readFileSync(gate.target)) : null;
+      const backupHash = fs.existsSync(gate.backup) ? sha256(fs.readFileSync(gate.backup)) : null;
+      if (gate.oldExists) {
+        if (targetHash !== gate.oldDigest) {
+          if (backupHash !== gate.oldDigest) throw new Error('old config backup is missing or changed');
+          durableRemoveFileSync(gate.target);
+          durableRenameSync(gate.backup, gate.target);
+        }
+      } else if (targetHash === gate.newDigest || targetHash === null) {
+        durableRemoveFileSync(gate.target);
+      } else {
+        throw new Error('config changed externally');
+      }
+    } catch (err) {
+      failures.push(`${gate.target}: ${(err as Error).message}`);
+    }
+  }
+
+  if (failures.length > 0) throw new Error(`surface rollback incomplete: ${failures.join('; ')}`);
+  for (const root of journal.createdRoots) {
+    try {
+      if (fs.existsSync(root) && fs.readdirSync(root).length === 0) durableRemoveEmptyDirectorySync(root);
+    } catch { /* a concurrent/unknown entry keeps the root */ }
+  }
+}
+
+function finishNewParticipants(journal: SurfaceJournal): void {
+  const failures: string[] = [];
+  for (const operation of journal.operations) {
+    try {
+      const targetDigest = digestEntry(operation.target);
+      if (operation.newExists) {
+        if (targetDigest === operation.newDigest) continue;
+        if (targetDigest !== null) throw new Error('target changed externally');
+        if (digestEntry(operation.stage) !== operation.newDigest) throw new Error('new stage is missing or changed');
+        fs.mkdirSync(operation.root, { recursive: true });
+        durableRenameSync(operation.stage, operation.target);
+      } else if (targetDigest !== null) {
+        if (targetDigest === operation.oldDigest) durableRemoveEntrySync(operation.target);
+        else throw new Error('target changed externally');
+      }
+    } catch (err) {
+      failures.push(`${operation.target}: ${(err as Error).message}`);
+    }
+  }
+  if (journal.gate) {
+    const gate = journal.gate;
+    try {
+      const targetHash = fs.existsSync(gate.target) ? sha256(fs.readFileSync(gate.target)) : null;
+      if (targetHash !== gate.newDigest) {
+        if (targetHash !== null) throw new Error('config changed externally');
+        if (!fs.existsSync(gate.stage) || sha256(fs.readFileSync(gate.stage)) !== gate.newDigest) throw new Error('new config stage is missing or changed');
+        durableRenameSync(gate.stage, gate.target);
+      }
+    } catch (err) {
+      failures.push(`${gate.target}: ${(err as Error).message}`);
+    }
+  }
+  if (failures.length > 0) throw new Error(`surface roll-forward incomplete: ${failures.join('; ')}`);
+}
+
+function validateJournal(
+  journal: SurfaceJournal,
+  layout: Layout,
+  expectedGatePath?: string,
+): void {
+  if (journal.version !== 1 || typeof journal.transactionId !== 'string') throw new Error('surface recovery journal is malformed');
+  const allowedRoots = new Set(layout.kinds.map((kind) => path.resolve(assertDestWithinConfigHome(kind.home ?? layout.configDir, kind.destSubpath))));
+  for (const operation of journal.operations) assertOperationConfined(operation, journal.transactionId, allowedRoots);
+  for (const root of journal.createdRoots) {
+    if (!allowedRoots.has(path.resolve(root))) throw new Error(`surface recovery refused unknown created root: ${root}`);
+  }
+  if (journal.gate) {
+    if (!expectedGatePath || path.resolve(journal.gate.target) !== path.resolve(expectedGatePath)) {
+      throw new Error('surface recovery requires the original authorized planning config path');
+    }
+    const gateDir = path.dirname(path.resolve(expectedGatePath));
+    if (path.dirname(path.resolve(journal.gate.stage)) !== gateDir || path.dirname(path.resolve(journal.gate.backup)) !== gateDir) {
+      throw new Error('surface recovery refused unconfined gate custody path');
+    }
+  }
+}
+
+function readSurfaceJournal(runtimeConfigDir: string): SurfaceJournal | null {
+  const journalPath = path.join(runtimeConfigDir, SURFACE_JOURNAL_FILE_NAME);
+  try {
+    const parsed = JSON.parse(fs.readFileSync(journalPath, 'utf8')) as SurfaceJournal;
+    return parsed;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw new Error(`surface recovery journal is unreadable: ${(err as Error).message}`);
+  }
+}
+
+function reconcileSurfaceTransaction(runtimeConfigDir: string, layout: Layout, expectedGatePath?: string): 'none' | 'rolled-back' | 'committed' {
+  const journal = readSurfaceJournal(runtimeConfigDir);
+  if (!journal) return 'none';
+  validateJournal(journal, layout, expectedGatePath);
+  const currentSurface = exactFileState(path.join(runtimeConfigDir, SURFACE_FILE_NAME));
+  const matchesOld = currentSurface.exists === journal.oldSurface.exists && currentSurface.sha256 === journal.oldSurface.sha256;
+  const matchesNew = currentSurface.exists === journal.newSurface.exists && currentSurface.sha256 === journal.newSurface.sha256;
+
+  if (journal.phase === 'complete' || (!matchesOld && matchesNew)) {
+    finishNewParticipants(journal);
+    removeCustody(journal, runtimeConfigDir);
+    return 'committed';
+  }
+  if (matchesOld) {
+    restoreOldParticipants(journal);
+    removeCustody(journal, runtimeConfigDir);
+    return 'rolled-back';
+  }
+  throw new Error('surface recovery conflict: committed state matches neither recorded old nor new bytes');
+}
+
+function withSurfaceMutationLock<T>(runtimeConfigDir: string, layout: Layout, expectedGatePath: string | undefined, fn: () => T): T {
+  const lockPath = path.join(runtimeConfigDir, SURFACE_LOCK_FILE_NAME);
+  if (HELD_SURFACE_LOCKS.has(lockPath)) return fn();
+  const handle = capabilityLock.acquireLock(lockPath, { waitForFresh: true, maxAttempts: 400, throwOnError: true });
+  if (!handle) throw new Error(`Runtime Surface mutation is already in progress: ${lockPath}`);
+  HELD_SURFACE_LOCKS.add(lockPath);
+  try {
+    reconcileSurfaceTransaction(runtimeConfigDir, layout, expectedGatePath);
+    return fn();
+  } finally {
+    HELD_SURFACE_LOCKS.delete(lockPath);
+    capabilityLock.releaseLock(handle);
+  }
+}
+
+function executeSurfaceJournal(runtimeConfigDir: string, journal: SurfaceJournal): { committed: boolean; warning?: string } {
+  const journalPath = path.join(runtimeConfigDir, SURFACE_JOURNAL_FILE_NAME);
+  writeSurfaceJournal(runtimeConfigDir, journal);
+  try {
+    for (const operation of journal.operations) promoteOperation(operation);
+    if (journal.gate) promoteGate(journal.gate);
+
+    if (journal.oldSurface.exists === journal.newSurface.exists && journal.oldSurface.sha256 === journal.newSurface.sha256) {
+      journal.phase = 'complete';
+      writeSurfaceJournal(runtimeConfigDir, journal);
+    } else {
+      if (journal.newSurface.exists) {
+        durableWriteFileSync(path.join(runtimeConfigDir, SURFACE_FILE_NAME), journal.newSurface.bytes);
+      } else {
+        durableRemoveFileSync(path.join(runtimeConfigDir, SURFACE_FILE_NAME));
+      }
+    }
+  } catch (err) {
+    const current = exactFileState(path.join(runtimeConfigDir, SURFACE_FILE_NAME));
+    const committed = current.exists === journal.newSurface.exists && current.sha256 === journal.newSurface.sha256 &&
+      !(journal.oldSurface.exists === journal.newSurface.exists && journal.oldSurface.sha256 === journal.newSurface.sha256);
+    if (committed) {
+      return { committed: true, warning: `surface committed; cleanup/recovery required: ${(err as Error).message}` };
+    }
+    try {
+      restoreOldParticipants(journal);
+      removeCustody(journal, runtimeConfigDir);
+    } catch (rollbackErr) {
+      throw new Error(`${(err as Error).message}; recovery retained because rollback failed: ${(rollbackErr as Error).message}`);
+    }
+    throw err;
+  }
+
+  try {
+    removeCustody(journal, runtimeConfigDir);
+    return { committed: true };
+  } catch (err) {
+    // State (or the internal state-neutral completion phase) is already
+    // committed. Keep custody for the next reconciliation and report success.
+    if (!fs.existsSync(journalPath)) writeSurfaceJournal(runtimeConfigDir, journal);
+    return { committed: true, warning: `surface committed; cleanup/recovery required: ${(err as Error).message}` };
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Apply
 // ---------------------------------------------------------------------------
@@ -371,7 +1019,7 @@ function resolveSurface(runtimeConfigDir: string, manifest: Map<string, string[]
  * Re-stage the active surface using the resolved layout.
  * Iterates layout.kinds and syncs each artifact kind to its destination.
  */
-function applySurface(runtimeConfigDir: string, layout: Layout, manifest: Map<string, string[]> | object, clusterMap?: ClusterMap | Record<string, string[]>, registry?: { capabilityClusters?: Record<string, string[]>; profileMembership?: Record<string, { tier: string; profiles: string[] }> }, opts?: ApplySurfaceOptions, deps: TestHomeGuardDeps = {}): { name: string; skills: Set<string>; agents: Set<string> } {
+function applySurface(runtimeConfigDir: string, layout: Layout, manifest: Map<string, string[]> | object, clusterMap?: ClusterMap | Record<string, string[]>, registry?: { capabilityClusters?: Record<string, string[]>; profileMembership?: Record<string, { tier: string; profiles: string[] }> }, opts?: ApplySurfaceOptions, deps: TestHomeGuardDeps = {}): SurfaceApplyResult {
   if (path.resolve(runtimeConfigDir) !== path.resolve(layout.configDir)) {
     throw new TypeError('applySurface runtimeConfigDir must match layout.configDir');
   }
@@ -381,96 +1029,104 @@ function applySurface(runtimeConfigDir: string, layout: Layout, manifest: Map<st
   testHomeGuard.assertTestHomeSandboxed('applySurface', layout.runtime, layout.kinds, {
     os: deps.os, env: deps.env,
   });
-  const skillManifest = normalizeSkillManifest(layout.configDir, manifest);
-  const resolved = resolveSurface(layout.configDir, skillManifest, clusterMap, registry);
-  // Profile toggles must converge retired surfaces too. Once a kind disappears
-  // from artifactLayout there is no normal sync pass left to prune it (#2644).
-  retiredArtifactCleanup.pruneRetiredRuntimeArtifacts(layout.runtime, layout.configDir);
-  // #1575: agents kind now mirrors createRuntimeArtifactInstallPlan — build
-  // agentCtx (pathPrefix + attribution) and pass it to kind.stage() so
-  // stageAgentsForRuntimeWithConverter applies the full inline-loop pipeline
-  // (pathRewrites -> attribution -> converter -> normalize). Without this,
-  // surface-path agents lack path-prefix rewrites and Co-Authored-By trailers,
-  // diverging from a fresh install.
-  const _homedirFn: () => string = opts?.homedir ?? (() => os.homedir());
-  const _resolvedTarget = posixNormalize(path.resolve(layout.configDir));
-  const _homeDir = posixNormalize(_homedirFn());
-  // #2870: same judgment as createRuntimeArtifactInstallPlan's identical
-  // line — `layout.scope` is already the resolved scope value on the
-  // `Layout` this function received. `layout.scope` is optional, so the
-  // pre-existing `?? 'global'` default is kept ahead of the call: it must
-  // run BEFORE `isGlobalScope`, because `isGlobalScope(undefined)` throws
-  // (unlike the old inline `undefined === 'global'`, which silently
-  // evaluated to `false`) — the default is what makes an undefined scope
-  // resolve to `'global'` here, exactly as it did before. `isGlobalScope`
-  // then projects the defaulted value to the boolean `_computePathPrefix`'s
-  // existing `isGlobal: boolean` API requires.
-  const _isGlobal = isGlobalScope(layout.scope ?? 'global');
-  const _isOpencode = layout.runtime === 'opencode';
-  const _isWindowsHost = (opts?.platform ?? process.platform) === 'win32';
-  const _pathPrefix = runtimeArtifactConversion._computePathPrefix({ isGlobal: _isGlobal, isOpencode: _isOpencode, isWindowsHost: _isWindowsHost, resolvedTarget: _resolvedTarget, homeDir: _homeDir });
-  const _attribution = opts?.resolveAttribution ? opts.resolveAttribution(layout.runtime) : undefined;
-  // #2875 Part 2 (row I1): layout.configDir is this call's install root.
-  const agentCtx: AgentCtx = { runtime: layout.runtime, pathPrefix: _pathPrefix, attribution: _attribution, targetDir: layout.configDir };
+  return withSurfaceMutationLock(runtimeConfigDir, layout, opts?.gateParticipant?.path ?? opts?.gatePath, () => {
+    if (opts?.expectedSurface) {
+      const current = exactFileState(path.join(runtimeConfigDir, SURFACE_FILE_NAME));
+      if (current.exists !== opts.expectedSurface.exists || current.bytes !== opts.expectedSurface.bytes) {
+        throw new Error('surface transaction conflict: committed state changed before the mutation lock was acquired');
+      }
+    }
+    const skillManifest = normalizeSkillManifest(layout.configDir, manifest);
+    const resolved = resolveSurface(layout.configDir, skillManifest, clusterMap, registry, opts?.surfaceState);
+    // #1575: agents kind mirrors createRuntimeArtifactInstallPlan. Build the
+    // converter context once, then pre-stage EVERY kind before any destination
+    // entry is renamed.
+    const homedirFn: () => string = opts?.homedir ?? (() => os.homedir());
+    const resolvedTarget = posixNormalize(path.resolve(layout.configDir));
+    const homeDir = posixNormalize(homedirFn());
+    const isGlobal = isGlobalScope(layout.scope ?? 'global');
+    const pathPrefix = runtimeArtifactConversion._computePathPrefix({
+      isGlobal,
+      isOpencode: layout.runtime === 'opencode',
+      isWindowsHost: (opts?.platform ?? process.platform) === 'win32',
+      resolvedTarget,
+      homeDir,
+    });
+    const attribution = opts?.resolveAttribution ? opts.resolveAttribution(layout.runtime) : undefined;
+    const agentCtx: AgentCtx = { runtime: layout.runtime, pathPrefix, attribution, targetDir: layout.configDir };
+    const surfaceState = opts && Object.prototype.hasOwnProperty.call(opts, 'surfaceState')
+      ? opts.surfaceState
+      : readSurface(layout.configDir);
+    const baseProfileName = surfaceState?.baseProfile ?? readActiveProfile(layout.configDir) ?? 'full';
+    const hasSurfaceMods = !!surfaceState && (
+      surfaceState.disabledClusters.length > 0 ||
+      surfaceState.explicitAdds.length > 0 ||
+      surfaceState.explicitRemoves.length > 0
+    );
+    const isUnmodifiedFull = baseProfileName === 'full' && !hasSurfaceMods;
+    const stagedKinds: StagedKind[] = [];
+    const tempDirsToClean = new Set<string>();
 
-  const tempDirsToClean: string[] = [];
-  // #1575: When the surface has no state modifications AND the base profile is
-  // 'full', pass the '*' sentinel for agents staging so ALL agents are staged —
-  // matching the install path which uses { skills: '*' }. Without this, agents
-  // not referenced by any skill's _calls_agents_ manifest entry would be silently
-  // dropped from the surface path. For tiered profiles (core/standard) or when
-  // surface mods exist, pass the resolved set so only the filtered subset stages.
-  const _surfaceState = readSurface(layout.configDir);
-  const _baseProfileName = (_surfaceState && _surfaceState.baseProfile)
-    ? _surfaceState.baseProfile
-    : (readActiveProfile(layout.configDir) || 'full');
-  const _hasSurfaceMods = !!_surfaceState && (
-    _surfaceState.disabledClusters.length > 0 ||
-    _surfaceState.explicitAdds.length > 0 ||
-    _surfaceState.explicitRemoves.length > 0
-  );
-  const _isUnmodifiedFull = _baseProfileName === 'full' && !_hasSurfaceMods;
-  try {
-    for (const kind of layout.kinds) {
-      let staged: string;
-      if (kind.kind === 'agents') {
-        const agentProfile = _isUnmodifiedFull ? { ...resolved, skills: '*' as const } : resolved;
-        staged = kind.stage(agentProfile, agentCtx);
-      } else {
-        staged = kind.stage(resolved);
-      }
-      if (kind.kind === 'skills') {
-        runtimeArtifactConversion.rewriteStagedSkillBodies(staged, {
-          runtime: layout.runtime,
-          configDir: layout.configDir,
-          scope: layout.scope ?? 'global',
-        });
-      } else if (kind.kind === 'commands') {
-        const rewritten: string | undefined = runtimeArtifactConversion.rewriteStagedCommandBodies(staged, {
-          runtime: layout.runtime,
-          configDir: layout.configDir,
-          scope: layout.scope ?? 'global',
-        }) as string | undefined;
-        if (rewritten && rewritten !== staged) {
-          staged = rewritten;
-          tempDirsToClean.push(rewritten);
+    try {
+      for (const kind of layout.kinds) {
+        let staged = kind.kind === 'agents'
+          ? kind.stage(isUnmodifiedFull ? { ...resolved, skills: '*' as const } : resolved, agentCtx)
+          : kind.stage(resolved);
+        tempDirsToClean.add(staged);
+        if (kind.kind === 'skills' || kind.kind === 'kimi-agents') {
+          const rewritten = runtimeArtifactConversion.rewriteStagedSkillBodies(staged, {
+            runtime: layout.runtime,
+            configDir: layout.configDir,
+            scope: layout.scope ?? 'global',
+          }) as string | undefined;
+          if (rewritten && rewritten !== staged) { staged = rewritten; tempDirsToClean.add(rewritten); }
+        } else if (kind.kind === 'commands') {
+          const rewritten = runtimeArtifactConversion.rewriteStagedCommandBodies(staged, {
+            runtime: layout.runtime,
+            configDir: layout.configDir,
+            scope: layout.scope ?? 'global',
+          }) as string | undefined;
+          if (rewritten && rewritten !== staged) { staged = rewritten; tempDirsToClean.add(rewritten); }
         }
+        stagedKinds.push({
+          kind,
+          stagedDir: staged,
+          destDir: assertDestWithinConfigHome(kind.home ?? layout.configDir, kind.destSubpath),
+        });
       }
-      // #2911: honor kind.home as a FALLBACK-preferred override (e.g. Codex
-      // skills -> $HOME/.agents), never a blanket replacement — kinds without
-      // a `home` must keep resolving against layout.configDir. This must stay
-      // in lockstep with _copyStaged's root selection in src/install-engine.cts;
-      // the parity test in tests/runtime-artifact-layout-surface.test.cjs
-      // enforces that the two writers never diverge again.
-      const dest = assertDestWithinConfigHome(kind.home ?? layout.configDir, kind.destSubpath);
-      _syncGsdDir(staged, dest, kind, skillManifest, layout.runtime);
+
+      const commit = (): { committed: boolean; warning?: string } => {
+        const gateParticipant = opts?.prepareGateParticipant
+          ? opts.prepareGateParticipant()
+          : opts?.gateParticipant;
+        const journal = buildSurfaceJournal(
+          runtimeConfigDir,
+          layout,
+          stagedKinds,
+          skillManifest,
+          opts?.surfaceState,
+          gateParticipant,
+        );
+        return executeSurfaceJournal(runtimeConfigDir, journal);
+      };
+      const outcome = opts?.withGateLock ? opts.withGateLock(commit) : commit();
+      if (outcome.warning) process.stderr.write(`[gsd] Warning: ${outcome.warning}\n`);
+
+      // A retired kind has no current layout entry to plan. Keep the existing
+      // manifest-proven cleanup after the state-last commit; failures here are
+      // advisory because the requested new surface is already committed.
+      try {
+        retiredArtifactCleanup.pruneRetiredRuntimeArtifacts(layout.runtime, layout.configDir);
+      } catch (err) {
+        process.stderr.write(`[gsd] Warning: surface committed but retired-artifact cleanup failed: ${(err as Error).message}\n`);
+      }
+      return outcome.warning ? { ...resolved, warning: outcome.warning } : resolved;
+    } finally {
+      for (const dir of tempDirsToClean) {
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
+      }
     }
-  } finally {
-    for (const dir of tempDirsToClean) {
-      try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
-    }
-  }
-  return resolved;
+  });
 }
 
 /**
@@ -725,6 +1381,37 @@ function listSurface(runtimeConfigDir: string, manifest: Map<string, string[]> |
   return { enabled, disabled, tokenCost };
 }
 
+/** Return a settled materialized view. Readers never wait behind a live writer:
+ * they report retry, while a crash-left journal is reconciled under the same
+ * mutation lock before any state is described as settled. */
+function listSettledSurface(
+  runtimeConfigDir: string,
+  layout: Layout,
+  manifest: Map<string, string[]> | object,
+  clusterMap?: ClusterMap | Record<string, string[]>,
+  registry?: { capabilityClusters?: Record<string, string[]>; profileMembership?: Record<string, { tier: string; profiles: string[] }> },
+  expectedGatePath?: string,
+): { enabled: string[]; disabled: string[]; tokenCost: number } {
+  if (path.resolve(runtimeConfigDir) !== path.resolve(layout.configDir)) {
+    throw new TypeError('listSettledSurface runtimeConfigDir must match layout.configDir');
+  }
+  const lockPath = path.join(runtimeConfigDir, SURFACE_LOCK_FILE_NAME);
+  if (HELD_SURFACE_LOCKS.has(lockPath)) {
+    throw new Error('Runtime Surface mutation is in progress; retry');
+  }
+  // Two attempts are the minimum that lets acquireLock atomically steal a
+  // verified-stale lock and then create our successor lock in this same call.
+  // Live holders remain fail-fast because waitForFresh stays false.
+  const handle = capabilityLock.acquireLock(lockPath, { maxAttempts: 2, throwOnError: true });
+  if (!handle) throw new Error('Runtime Surface mutation is in progress; retry');
+  try {
+    reconcileSurfaceTransaction(runtimeConfigDir, layout, expectedGatePath);
+    return listSurface(runtimeConfigDir, manifest, clusterMap, registry);
+  } finally {
+    capabilityLock.releaseLock(handle);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Exports
 // ---------------------------------------------------------------------------
@@ -735,6 +1422,9 @@ export = {
   resolveSurface,
   applySurface,
   listSurface,
+  listSettledSurface,
+  withSurfaceMutationLock,
+  reconcileSurfaceTransaction,
   // Exported for testing and for callers that need stand-alone pruning
   pruneSkillDirs,
   _syncGsdDir,

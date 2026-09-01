@@ -39,3 +39,23 @@ describe('#2116 regression: surface.md resolvable require + correct package', ()
     );
   });
 });
+
+describe('#4132 regression: surface.md uses the state-last public contract', () => {
+  const content = fs.readFileSync(SURFACE_MD, 'utf-8');
+
+  test('mutations pass an exact expected snapshot plus an in-memory candidate', () => {
+    assert.match(content, /surfaceState: candidate/);
+    assert.match(content, /expectedSurface/);
+    assert.doesNotMatch(content, /writeSurface\(runtimeConfigDir, surfaceState\)/);
+  });
+
+  test('reset is represented as an absent-state candidate, not an eager delete', () => {
+    assert.match(content, /candidate = null/);
+    assert.match(content, /surfaceState: null/);
+  });
+
+  test('list and status require the settled reader', () => {
+    assert.match(content, /listSettledSurface\(runtimeConfigDir, layout, manifest/);
+    assert.match(content, /in-progress\/retry/);
+  });
+});

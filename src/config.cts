@@ -728,6 +728,24 @@ function setConfigValues(
 }
 
 /**
+ * Pure candidate renderer for callers that commit planning config as one
+ * participant in a wider state-last transaction. It intentionally uses the
+ * same nested-key transform and serialization as setConfigValues.
+ */
+function renderConfigValuesCandidate(
+  oldBytes: string | null,
+  entries: Array<{ keyPath: string; value: unknown }>,
+): string {
+  const config = oldBytes === null || oldBytes === ''
+    ? {}
+    : JSON.parse(oldBytes) as Record<string, unknown>;
+  for (const entry of entries) {
+    _setNestedValue(config, entry.keyPath, entry.value);
+  }
+  return JSON.stringify(config, null, 2);
+}
+
+/**
  * Type-safe enum guard for config-set string-enum keys.
  *
  * Rejects any parsedValue that is not a plain string AND a member of `allowed`.
@@ -1314,5 +1332,6 @@ export = {
   // Exported for programmatic use by capability-writer and tests
   setConfigValue,
   setConfigValues,
+  renderConfigValuesCandidate,
   isValidProtectedBranches,
 };

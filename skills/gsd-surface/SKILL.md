@@ -36,7 +36,8 @@ Parse the first token of $ARGUMENTS:
 
 ## list / status
 
-Load the capability registry and call `listSurface(runtimeConfigDir, manifest, CLUSTERS, registry)` from
+Load the capability registry, resolve the layout, and call
+`listSettledSurface(runtimeConfigDir, layout, manifest, CLUSTERS, registry, expectedGatePath)` from
 the engine module at `${runtimeConfigDir}/gsd-core/bin/lib/surface.cjs`. The registry is loaded via:
 ```js
 const registry = require(runtimeConfigDir + '/gsd-core/bin/lib/capability-registry.cjs');
@@ -62,18 +63,53 @@ Base profile:   standard  (from .gsd-surface.json)
 Install profile: standard  (from .gsd-profile)
 ```
 
+`listSettledSurface` is required for both `list` and `status`: it fails with an
+in-progress/retry diagnostic while a live writer owns the surface lock, and
+reconciles a crash-left journal before reporting a settled view. Resolve
+`expectedGatePath` through the deployed Planning Workspace module when inside a
+project; if a pending mixed gate transaction cannot be authorized, report the
+recovery error rather than falling back to the unlocked `listSurface` reader.
+
+---
+
+## Mutation protocol
+
+Every mutation below is candidate-first and state-last. Read the exact old
+surface bytes/existence, derive the candidate in memory, then call `applySurface`
+once with both `surfaceState` and `expectedSurface`:
+
+```js
+const surfacePath = path.join(runtimeConfigDir, '.gsd-surface.json');
+const oldExists = fs.existsSync(surfacePath);
+const oldBytes = oldExists ? fs.readFileSync(surfacePath, 'utf8') : '';
+const expectedSurface = { exists: oldExists, bytes: oldBytes };
+const result = applySurface(runtimeConfigDir, layout, manifest, CLUSTERS, registry, {
+  surfaceState: candidate, // SurfaceState; null means reset to install profile
+  expectedSurface,
+});
+```
+
+Never call `writeSurface`, delete `.gsd-surface.json`, or expose candidate bytes
+before `applySurface`: artifact staging/promotion must succeed before the exact
+candidate state is durably committed. A conflict or staging failure leaves the
+old state and artifacts settled; a returned `warning` means commit succeeded but
+recovery cleanup remains and must be shown to the user.
+
 ---
 
 ## profile \<name\>
 
 1. Read current surface: `readSurface(runtimeConfigDir)` → if null, seed from `readActiveProfile(runtimeConfigDir)`.
 2. Set `surfaceState.baseProfile = name`.
-3. `writeSurface(runtimeConfigDir, surfaceState)`.
-4. Resolve and re-apply:
+3. Treat that object as the in-memory `candidate`; do not write it directly.
+4. Resolve and apply it with the Mutation protocol above:
    ```js
    const registry = require(runtimeConfigDir + '/gsd-core/bin/lib/capability-registry.cjs');
    const layout = resolveRuntimeArtifactLayout(runtime, runtimeConfigDir, scope);
-   applySurface(runtimeConfigDir, layout, manifest, CLUSTERS, registry);
+   applySurface(runtimeConfigDir, layout, manifest, CLUSTERS, registry, {
+     surfaceState: candidate,
+     expectedSurface,
+   });
    ```
 5. Confirm: "Surface updated to profile `<name>`. N skills enabled."
 
@@ -87,11 +123,14 @@ Valid cluster names: `core_loop`, `audit_review`, `milestone`, `research_ideate`
 1. Validate cluster name against `Object.keys(CLUSTERS)`.
 2. Read or initialize surface state.
 3. Add cluster to `surfaceState.disabledClusters` (deduplicate).
-4. `writeSurface` → resolve layout → `applySurface`:
+4. Treat the result as `candidate`, then resolve layout and use the Mutation protocol:
    ```js
    const registry = require(runtimeConfigDir + '/gsd-core/bin/lib/capability-registry.cjs');
    const layout = resolveRuntimeArtifactLayout(runtime, runtimeConfigDir, scope);
-   applySurface(runtimeConfigDir, layout, manifest, CLUSTERS, registry);
+   applySurface(runtimeConfigDir, layout, manifest, CLUSTERS, registry, {
+     surfaceState: candidate,
+     expectedSurface,
+   });
    ```
 5. Confirm: "Disabled cluster `<cluster>`. N skills removed from surface."
 
@@ -101,11 +140,14 @@ Valid cluster names: `core_loop`, `audit_review`, `milestone`, `research_ideate`
 
 1. Read surface state; if null, nothing to enable — print "No surface delta active."
 2. Remove cluster from `surfaceState.disabledClusters`.
-3. `writeSurface` → resolve layout → `applySurface`:
+3. Treat the result as `candidate`, then resolve layout and use the Mutation protocol:
    ```js
    const registry = require(runtimeConfigDir + '/gsd-core/bin/lib/capability-registry.cjs');
    const layout = resolveRuntimeArtifactLayout(runtime, runtimeConfigDir, scope);
-   applySurface(runtimeConfigDir, layout, manifest, CLUSTERS, registry);
+   applySurface(runtimeConfigDir, layout, manifest, CLUSTERS, registry, {
+     surfaceState: candidate,
+     expectedSurface,
+   });
    ```
 4. Confirm: "Enabled cluster `<cluster>`. N skills added back to surface."
 
@@ -114,8 +156,10 @@ Valid cluster names: `core_loop`, `audit_review`, `milestone`, `research_ideate`
 ## reset
 
 1. Check if `.gsd-surface.json` exists.
-2. Delete it.
-3. Re-apply using only `readActiveProfile(runtimeConfigDir)` (install-time profile).
+2. Set `candidate = null`; do not delete the file directly.
+3. Use the Mutation protocol with `surfaceState: null`. The transaction stages
+   the install-time profile and durably removes `.gsd-surface.json` only after
+   artifact promotion succeeds.
 4. Confirm: "Surface reset to install-time profile `<name>`."
 
 ---

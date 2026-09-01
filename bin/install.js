@@ -789,7 +789,13 @@ const {
 } = require(path.join(_gsdLibDir, 'installer-migration-report.cjs'));
 const {
   resolveRuntimeArtifactLayout,
+  resolveRuntimeArtifactLayoutForInstall,
 } = require(path.join(_gsdLibDir, 'runtime-artifact-layout.cjs'));
+const {
+  withSurfaceMutationLock,
+  readSurface,
+  resolveSurface,
+} = require(path.join(_gsdLibDir, 'surface.cjs'));
 const {
   assertDestWithinConfigHome,
   createRuntimeArtifactInstallPlan,
@@ -819,6 +825,7 @@ const installEngine = require(path.join(_gsdLibDir, 'install-engine.cjs'));
 // surface either — found and retired in the same sweep.
 const {
   installRuntimeArtifacts,
+  provisionRuntimeSurfaceCorpus,
   uninstallRuntimeArtifacts,
   installOpencodeFamilySkills,
   installAgentsKindStandalone,
@@ -10428,6 +10435,20 @@ function install(isGlobal, runtime = DEFAULT_RUNTIME, options = {}) {
       ? process.cwd()
       : path.join(process.cwd(), dirName);
 
+  // Serialize the complete installer — including the gsd-core corpus refresh —
+  // with Runtime Surface writers. The recursive call is module-local and the
+  // marker prevents a second acquisition; install-engine's narrower lock is
+  // then re-entrant through the shared surface module.
+  if (options._surfaceLockHeld !== true) {
+    const _lockLayout = resolveRuntimeArtifactLayoutForInstall(runtime, targetDir, _installScopeId);
+    return withSurfaceMutationLock(
+      targetDir,
+      _lockLayout,
+      path.join(process.cwd(), '.planning', 'config.json'),
+      () => install(isGlobal, runtime, { ...options, _surfaceLockHeld: true }),
+    );
+  }
+
   // #3664: a --config-dir destination holding foreign agent files gets an
   // explicit install-time warning — never a silent Claude-shaped emit.
   if (isGlobal) {
@@ -10512,7 +10533,7 @@ function install(isGlobal, runtime = DEFAULT_RUNTIME, options = {}) {
   // one) is honored on every profile, `full` included (#2322 blocker 2).
   const _commandsDir = path.join(src, 'commands', 'gsd');
   const _skillsManifest = _isCoreProfileAlias ? new Map() : loadSkillsManifest(_commandsDir);
-  const _resolvedProfile = resolveProfile({
+  let _resolvedProfile = resolveProfile({
     modes: [_activeProfileName],
     manifest: _skillsManifest,
     registry: _installedCapabilityRegistry,
@@ -10905,6 +10926,28 @@ function install(isGlobal, runtime = DEFAULT_RUNTIME, options = {}) {
   if (_isSkillsRuntime) {
     // Layout-driven install for skills-based runtimes (full and minimal modes)
     const scope = _installScopeId;
+    // Refresh the installation-owned Runtime Surface input before the adapter
+    // resolves its layout. On upgrades this prevents a complete but older
+    // installed corpus from winning over the executing package. The engine
+    // still provisions for direct callers; this full-installer seam closes the
+    // old-version window before provider selection occurs.
+    const _preInstallLayout = resolveRuntimeArtifactLayoutForInstall(runtime, targetDir, scope);
+    provisionRuntimeSurfaceCorpus(_preInstallLayout, targetDir, scope);
+    // #4132 S04: an upgrade must preserve and converge the already-committed
+    // Runtime Surface selection, not reinstall the broader profile and leave
+    // state claiming a narrower surface than the artifacts on disk. The
+    // installer owns the surface lock at this point and reconciliation already
+    // ran before this recursive install body began.
+    const _committedSurface = readSurface(targetDir);
+    if (_committedSurface) {
+      _resolvedProfile = resolveSurface(
+        targetDir,
+        loadSkillsManifest(_commandsDir),
+        undefined,
+        _installedCapabilityRegistry,
+        _committedSurface,
+      );
+    }
     // ADR-1239 upgrade 3 / #2088: a kind may declare an alternate install `home`
     // (e.g. Codex skills -> $HOME/.agents/skills) instead of the runtime's normal
     // configDir. Resolve the ACTUAL on-disk skills root here, descriptor-driven
@@ -11226,6 +11269,13 @@ function install(isGlobal, runtime = DEFAULT_RUNTIME, options = {}) {
   } else {
     failures.push('gsd-core');
   }
+
+  // The gsd-core distribution copy above intentionally replaces the entire
+  // installed tree. Re-provision the Runtime Surface corpus afterwards so the
+  // durable raw input survives that replacement; this also leaves Claude's
+  // compatibility marker targeting installation-owned content.
+  const _installedLayout = resolveRuntimeArtifactLayout(runtime, targetDir, _installScopeId);
+  provisionRuntimeSurfaceCorpus(_installedLayout, targetDir, _installScopeId);
 
   // #2624: the .gsd-source marker is now written by _writeGsdSourceMarker()
   // BEFORE staging reads it (see the early call above the _isSkillsRuntime

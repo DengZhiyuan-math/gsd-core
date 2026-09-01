@@ -59,6 +59,7 @@ const {
 
 const {
   resolveRuntimeArtifactLayout,
+  resolveRuntimeArtifactLayoutForInstall,
 } = require('../gsd-core/bin/lib/runtime-artifact-layout.cjs');
 
 const { applySurface } = require('../gsd-core/bin/lib/surface.cjs');
@@ -170,6 +171,101 @@ describe('installRuntimeArtifacts — consumes Runtime Artifact Install Plan Mod
     );
     assert.ok(!fs.existsSync(cleanupDir), 'failure cleanup dir must be removed');
   });
+});
+
+describe('installRuntimeArtifacts — durable Runtime Surface corpus (#4132)', () => {
+  test('global Codex owns the canonical commands and agents corpus', (t) => {
+    const configDir = createTempDir('gsd-codex-surface-corpus-');
+    t.after(() => cleanup(configDir));
+    sandboxHome(t, configDir);
+
+    installRuntimeArtifacts('codex', configDir, 'global', RESOLVED_CORE);
+
+    assert.deepStrictEqual(
+      snapshot2362Dir(path.join(configDir, 'gsd-core', 'commands', 'gsd')),
+      snapshot2362Dir(path.join(__dirname, '..', 'commands', 'gsd')),
+      'installed commands corpus must match the package source tree',
+    );
+    assert.deepStrictEqual(
+      snapshot2362Dir(path.join(configDir, 'gsd-core', 'agents')),
+      snapshot2362Dir(path.join(__dirname, '..', 'agents')),
+      'installed agents corpus must match the package source tree',
+    );
+  });
+
+  test('agents-only and empty layouts derive corpus needs from layout kinds', (t) => {
+    const windsurfDir = createTempDir('gsd-windsurf-surface-corpus-');
+    const piDir = createTempDir('gsd-pi-surface-corpus-');
+    const vscodeDir = createTempDir('gsd-vscode-surface-corpus-');
+    t.after(() => { cleanup(windsurfDir); cleanup(piDir); cleanup(vscodeDir); });
+
+    installRuntimeArtifacts('windsurf', windsurfDir, 'global', RESOLVED_CORE);
+    assert.ok(fs.existsSync(path.join(windsurfDir, 'gsd-core', 'agents')));
+    assert.ok(!fs.existsSync(path.join(windsurfDir, 'gsd-core', 'commands', 'gsd')));
+
+    installRuntimeArtifacts('pi', piDir, 'global', RESOLVED_CORE);
+    installRuntimeArtifacts('vscode', vscodeDir, 'global', RESOLVED_CORE);
+    assert.ok(!fs.existsSync(path.join(piDir, 'gsd-core', 'commands')));
+    assert.ok(!fs.existsSync(path.join(piDir, 'gsd-core', 'agents')));
+    assert.ok(!fs.existsSync(path.join(vscodeDir, 'gsd-core', 'commands')));
+    assert.ok(!fs.existsSync(path.join(vscodeDir, 'gsd-core', 'agents')));
+  });
+
+  test('local Claude and Codex installs do not gain the global corpus', (t) => {
+    const claudeDir = createTempDir('gsd-claude-local-no-corpus-');
+    const codexDir = createTempDir('gsd-codex-local-no-corpus-');
+    t.after(() => { cleanup(claudeDir); cleanup(codexDir); });
+
+    installRuntimeArtifacts('claude', claudeDir, 'local', RESOLVED_CORE);
+    installRuntimeArtifacts('codex', codexDir, 'local', RESOLVED_CORE);
+    for (const configDir of [claudeDir, codexDir]) {
+      assert.ok(!fs.existsSync(path.join(configDir, 'gsd-core', 'commands')));
+      assert.ok(!fs.existsSync(path.join(configDir, 'gsd-core', 'agents')));
+    }
+  });
+
+  test('refresh restores canonical bytes and removes only manifest-proven stale corpus files', (t) => {
+    const configDir = createTempDir('gsd-corpus-refresh-');
+    t.after(() => cleanup(configDir));
+    sandboxHome(t, configDir);
+    installRuntimeArtifacts('codex', configDir, 'global', RESOLVED_CORE);
+
+    const commandsDir = path.join(configDir, 'gsd-core', 'commands', 'gsd');
+    const canonicalName = fs.readdirSync(commandsDir).find((name) => name.endsWith('.md'));
+    assert.ok(canonicalName);
+    fs.writeFileSync(path.join(commandsDir, canonicalName), '# corrupted\n');
+    fs.writeFileSync(path.join(commandsDir, 'stale-owned.md'), '# stale\n');
+    fs.writeFileSync(path.join(commandsDir, 'unknown-neighbour.md'), '# preserve\n');
+    fs.writeFileSync(path.join(configDir, 'gsd-file-manifest.json'), JSON.stringify({
+      files: { 'gsd-core/commands/gsd/stale-owned.md': '0'.repeat(64) },
+    }));
+
+    installRuntimeArtifacts('codex', configDir, 'global', RESOLVED_CORE);
+    assert.strictEqual(
+      fs.readFileSync(path.join(commandsDir, canonicalName), 'utf8'),
+      fs.readFileSync(path.join(__dirname, '..', 'commands', 'gsd', canonicalName), 'utf8'),
+    );
+    assert.ok(!fs.existsSync(path.join(commandsDir, 'stale-owned.md')));
+    assert.strictEqual(fs.readFileSync(path.join(commandsDir, 'unknown-neighbour.md'), 'utf8'), '# preserve\n');
+  });
+
+  for (const runtime of ['codex', 'claude']) {
+    test(`full global ${runtime} manifest covers every installed corpus file with its hash`, (t) => {
+      const installed = runMinimalInstall({ runtime, scope: 'global' });
+      t.after(() => cleanup(installed.root));
+      const corpusRoots = [
+        ['gsd-core/commands/gsd/', path.join(installed.configDir, 'gsd-core', 'commands', 'gsd')],
+        ['gsd-core/agents/', path.join(installed.configDir, 'gsd-core', 'agents')],
+      ];
+      for (const [prefix, root] of corpusRoots) {
+        for (const file of walk(root)) {
+          const key = prefix + path.relative(root, file).replace(/\\/g, '/');
+          const hash = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+          assert.strictEqual(installed.manifest.files[key], hash, `${key} must be manifest-owned with the installed hash`);
+        }
+      }
+    });
+  }
 });
 
 const SKILLS_RUNTIMES_LAYOUT = [
@@ -405,7 +501,7 @@ describe('installRuntimeArtifacts — opencode / kilo flat commands', () => {
 // Stage the raw command set the way the installer's _stageSkills() does, so the
 // skills writer receives the same input as the flattened-command writer.
 function stageRawCommands(runtime, configDir) {
-  const layout = resolveRuntimeArtifactLayout(runtime, configDir, 'global');
+  const layout = resolveRuntimeArtifactLayoutForInstall(runtime, configDir, 'global');
   const commandsKind = layout.kinds.find((k) => k.kind === 'commands');
   return commandsKind.stage(RESOLVED_CORE);
 }
@@ -2657,7 +2753,8 @@ describe('fix-2644 — Cursor has one menu entry per GSD workflow', () => {
       files: { 'commands/gsd-help.md': crypto.createHash('sha256').update(content).digest('hex') },
     }));
 
-    const layout = resolveRuntimeArtifactLayout('cursor', configDir, 'global');
+    const layout = require('../gsd-core/bin/lib/runtime-artifact-layout.cjs')
+      .resolveRuntimeArtifactLayoutForInstall('cursor', configDir, 'global');
     applySurface(configDir, layout, MANIFEST);
 
     assert.ok(!fs.existsSync(path.join(commandsDir, 'gsd-help.md')),
@@ -5582,7 +5679,13 @@ const {
  */
 function writeMinimalSourceTree(baseDir, stems) {
   const srcDir = path.join(baseDir, 'src', 'commands', 'gsd');
+  const agentsDir = path.join(baseDir, 'src', 'agents');
   fs.mkdirSync(srcDir, { recursive: true });
+  fs.mkdirSync(agentsDir, { recursive: true });
+  // Hermes resolves one complete provider for its skills+agents layout. Keep
+  // this legacy-marker fixture complete so it exercises marker compatibility
+  // without relying on forbidden per-kind provider mixing (#4132).
+  fs.writeFileSync(path.join(agentsDir, 'gsd-test-agent.md'), '# test agent\n');
   for (const stem of stems) {
     fs.writeFileSync(path.join(srcDir, `${stem}.md`), [
       '---',
@@ -7583,6 +7686,11 @@ describe('#3719: real global Claude install — agents/*.md @-refs must resolve 
     const failures = [];
     for (const file of walk(rootDir)) {
       if (!file.endsWith('.md')) continue;
+      const relative = path.relative(claudeGlobal.configDir, file).replace(/\\/g, '/');
+      // The installation-owned Runtime Surface corpus is raw package input,
+      // not an emitted runtime artifact. It must remain byte-identical to the
+      // package and is validated separately by the corpus parity matrix.
+      if (relative.startsWith('gsd-core/commands/gsd/') || relative.startsWith('gsd-core/agents/')) continue;
       const content = fs.readFileSync(file, 'utf8');
       for (const line of splitLines(content)) {
         if (/@\$HOME\//.test(line.replace(INLINE_CODE_SPAN_RE, ''))) failures.push({ file, line });

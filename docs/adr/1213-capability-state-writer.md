@@ -80,3 +80,21 @@ New domain term recorded in `CONTEXT.md`: **Capability State Writer**.
 
 - Whether `enabled: true` for a capability below the install floor should auto-add it to surface `explicitAdds` (transitive closure) or warn-and-refuse.
 - Whether the round-trip `resolve ∘ write == identity` warrants a deterministic CI conformance test alongside ADR-894's registry gates.
+
+## Amendment (2026-09-01): state-last materializing batches (#4132)
+
+Decision item 3 and the rejected hard-rollback alternative above apply only to
+state-only and gate-only calls. They are superseded for a request that explicitly
+materializes a Runtime Surface. A materializing surface-plus-gate request is one
+logical crash-recoverable batch: fully stage all artifact kinds, durably journal
+exact old/new surface bytes and authorized participants, acquire the surface lock
+before the planning lock, promote artifacts and the config candidate, and durably
+publish `.gsd-surface.json` last as the logical commit point. Recovery converges
+to all-old before that commit and all-new after it; it makes no claim of physical
+atomicity across filesystem roots. A post-commit cleanup failure is returned in
+`warnings[]`, while a pre-commit materialization/rollback failure remains an
+`errors[]` operation-not-applied result per ADR-1411.
+
+The broader `/gsd-surface` command uses the same candidate-first `applySurface`
+protocol, including nullable candidate state for reset. Settled status uses the
+surface lock and reconciles a crash-left journal before reporting artifacts.

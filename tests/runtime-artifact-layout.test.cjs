@@ -22,7 +22,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 
-const { resolveRuntimeArtifactLayout, findInstallSourceRoot } = require('../gsd-core/bin/lib/runtime-artifact-layout.cjs');
+const { resolveRuntimeArtifactLayout, resolveRuntimeArtifactLayoutForInstall, resolveInstallSourceProvider, findInstallSourceRoot } = require('../gsd-core/bin/lib/runtime-artifact-layout.cjs');
 const capabilityRegistry = require('../gsd-core/bin/lib/capability-registry.cjs');
 const installProfiles = require('../gsd-core/bin/lib/install-profiles.cjs');
 const { install } = require('../bin/install.js');
@@ -537,7 +537,7 @@ const FAKE_STAGE_DIR = '/tmp/fake-config-dir-stage';
 
 describe('stage — agents kind (claude local)', () => {
   test('stage returns a valid directory for the agents kind', () => {
-    const layout = resolveRuntimeArtifactLayout('claude', FAKE_STAGE_DIR, 'local');
+    const layout = resolveRuntimeArtifactLayoutForInstall('claude', FAKE_STAGE_DIR, 'local');
     const agentsKind = layout.kinds.find(k => k.kind === 'agents');
     assert.ok(agentsKind, 'should have an agents kind');
 
@@ -549,7 +549,7 @@ describe('stage — agents kind (claude local)', () => {
 
 describe('stage — skills kind (claude global)', () => {
   test('stage returns a directory containing gsd-<stem>/SKILL.md entries', () => {
-    const layout = resolveRuntimeArtifactLayout('claude', FAKE_STAGE_DIR, 'global');
+    const layout = resolveRuntimeArtifactLayoutForInstall('claude', FAKE_STAGE_DIR, 'global');
     const skillsKind = layout.kinds.find(k => k.kind === 'skills');
     assert.ok(skillsKind, 'should have a skills kind');
 
@@ -565,7 +565,7 @@ describe('stage — skills kind (claude global)', () => {
   });
 
   test('stage with skills="*" produces flat layout for claude (#924: reverted from nested)', () => {
-    const layout = resolveRuntimeArtifactLayout('claude', FAKE_STAGE_DIR, 'global');
+    const layout = resolveRuntimeArtifactLayoutForInstall('claude', FAKE_STAGE_DIR, 'global');
     const skillsKind = layout.kinds.find(k => k.kind === 'skills');
     assert.ok(skillsKind, 'should have a skills kind');
 
@@ -593,7 +593,7 @@ describe('stage — skills kind (claude global)', () => {
 
 describe('stage — skills kind (kimi global)', () => {
   test('stage returns Kimi SKILL.md dirs and agent YAML/prompt artifacts', () => {
-    const layout = resolveRuntimeArtifactLayout('kimi', FAKE_STAGE_DIR, 'global');
+    const layout = resolveRuntimeArtifactLayoutForInstall('kimi', FAKE_STAGE_DIR, 'global');
     const skillsKind = layout.kinds.find(k => k.kind === 'skills');
     assert.ok(skillsKind, 'should have a skills kind');
 
@@ -636,7 +636,7 @@ describe('stage — skills kind (kimi global)', () => {
   });
 
   test('tracks Kimi agent staging dir before writing artifacts', () => {
-    const layout = resolveRuntimeArtifactLayout('kimi', FAKE_STAGE_DIR, 'global');
+    const layout = resolveRuntimeArtifactLayoutForInstall('kimi', FAKE_STAGE_DIR, 'global');
     const agentsKind = layout.kinds.find(k => k.kind === 'kimi-agents');
     assert.ok(agentsKind, 'should have a kimi-agents kind');
 
@@ -674,7 +674,7 @@ describe('stage — skills kind (kimi global)', () => {
 
 describe('stage — opencode commands kind', () => {
   test('opencode stage returns directory with .md files for selected skills', () => {
-    const layout = resolveRuntimeArtifactLayout('opencode', FAKE_STAGE_DIR);
+    const layout = resolveRuntimeArtifactLayoutForInstall('opencode', FAKE_STAGE_DIR);
     const commandsKind = layout.kinds.find(k => k.kind === 'commands');
     assert.ok(commandsKind, 'should have a commands kind');
 
@@ -691,7 +691,7 @@ describe('stage — opencode commands kind', () => {
 describe('stage — opencode/kilo skills kind (#784)', () => {
   for (const runtime of ['opencode', 'kilo']) {
     test(`${runtime} skills stage writes gsd-<stem>/SKILL.md with name + description`, () => {
-      const layout = resolveRuntimeArtifactLayout(runtime, FAKE_STAGE_DIR);
+      const layout = resolveRuntimeArtifactLayoutForInstall(runtime, FAKE_STAGE_DIR);
       const skillsKind = layout.kinds.find(k => k.kind === 'skills');
       assert.ok(skillsKind, 'should have a skills kind');
 
@@ -717,7 +717,7 @@ describe('stage — opencode/kilo skills kind (#784)', () => {
 
 describe('stage — cursor retired commands kind (#2644)', () => {
   test('cursor layout exposes no commands staging surface', () => {
-    const layout = resolveRuntimeArtifactLayout('cursor', FAKE_STAGE_DIR);
+    const layout = resolveRuntimeArtifactLayoutForInstall('cursor', FAKE_STAGE_DIR);
     const commandsKind = layout.kinds.find(k => k.kind === 'commands');
     assert.equal(commandsKind, undefined);
   });
@@ -921,9 +921,10 @@ describe('#1477 .gsd-source marker provisioning', () => {
   });
 
   // ── Failure 1 end-to-end: resolution succeeds FROM the deployed tree ─────────
-  // The deployed module's __dirname is <claudeDir>/gsd-core/bin/lib, which has no
-  // commands/gsd ancestor (global skills layout). Only the marker rescues it.
-  test('deployed global layout resolves the source root via the marker', () => {
+  // Fixed installs own a raw corpus below the deployed gsd-core tree. The
+  // marker remains compatible, but offline resolution no longer depends on
+  // the executing package path surviving.
+  test('deployed global layout resolves its installation-owned source corpus', () => {
     const claudeDir = path.join(tmpRoot, '.claude');
     fs.mkdirSync(claudeDir, { recursive: true });
     runInstall(true /* isGlobal */, 'claude');
@@ -939,21 +940,16 @@ describe('#1477 .gsd-source marker provisioning', () => {
     delete require.cache[deployedLayoutPath];
     const deployed = require(deployedLayoutPath);
 
-    // Negative proof that the bug condition exists: WITHOUT consulting the marker
-    // (no configDir argument), walk-up from the deployed tree has nothing to find.
-    assert.throws(
-      () => deployed.findInstallSourceRoot(),
-      /could not locate commands\/gsd/,
-      'deployed walk-up must fail without the marker — this is the regression condition',
-    );
+    const installedCorpus = path.join(claudeDir, 'gsd-core', 'commands', 'gsd');
+    assert.ok(fs.existsSync(installedCorpus), 'fixed install must own commands/gsd below gsd-core');
+    assert.equal(fs.realpathSync(deployed.findInstallSourceRoot()), fs.realpathSync(installedCorpus));
 
     // With the marker (configDir provided), list/status resolution succeeds.
     let resolved;
     assert.doesNotThrow(() => {
       resolved = deployed.findInstallSourceRoot(claudeDir);
     }, 'findInstallSourceRoot must resolve via the .gsd-source marker');
-    assert.equal(path.basename(resolved), 'gsd');
-    assert.ok(fs.existsSync(resolved));
+    assert.equal(fs.realpathSync(resolved), fs.realpathSync(installedCorpus));
   });
 
   // ── Adversarial marker-reader cases (no full install needed) ─────────────────
@@ -965,6 +961,7 @@ describe('#1477 .gsd-source marker provisioning', () => {
     test('marker pointing at a valid commands/gsd takes precedence over walk-up', () => {
       const fakeSrc = path.join(cfgDir, 'pkg', 'commands', 'gsd');
       fs.mkdirSync(fakeSrc, { recursive: true });
+      fs.writeFileSync(path.join(fakeSrc, 'gsd-test.md'), '# marker source\n');
       fs.writeFileSync(path.join(cfgDir, '.gsd-source'), fakeSrc + '\n', 'utf8');
 
       const resolved = findInstallSourceRoot(cfgDir);
@@ -985,6 +982,114 @@ describe('#1477 .gsd-source marker provisioning', () => {
       fs.writeFileSync(path.join(cfgDir, '.gsd-source'), '   \n', 'utf8');
       const resolved = findInstallSourceRoot(cfgDir);
       assert.equal(path.resolve(resolved), path.resolve(REPO_ROOT, 'commands', 'gsd'));
+    });
+
+    test('one complete installed provider wins over a different complete marker provider', () => {
+      const installedCommands = path.join(cfgDir, 'gsd-core', 'commands', 'gsd');
+      const installedAgents = path.join(cfgDir, 'gsd-core', 'agents');
+      fs.mkdirSync(installedCommands, { recursive: true });
+      fs.mkdirSync(installedAgents, { recursive: true });
+      fs.writeFileSync(path.join(installedCommands, 'gsd-test.md'), '# installed command\n');
+      fs.writeFileSync(path.join(installedAgents, 'gsd-test-agent.md'), '# installed agent\n');
+
+      const markerCommands = path.join(cfgDir, 'legacy-package', 'commands', 'gsd');
+      const markerAgents = path.join(cfgDir, 'legacy-package', 'agents');
+      fs.mkdirSync(markerCommands, { recursive: true });
+      fs.mkdirSync(markerAgents, { recursive: true });
+      fs.writeFileSync(path.join(markerCommands, 'gsd-test.md'), '# marker command\n');
+      fs.writeFileSync(path.join(markerAgents, 'gsd-test-agent.md'), '# marker agent\n');
+      fs.writeFileSync(path.join(cfgDir, '.gsd-source'), markerCommands + '\n');
+
+      const provider = resolveInstallSourceProvider(cfgDir, ['commands', 'agents']);
+      assert.equal(provider.kind, 'installed');
+      assert.equal(path.resolve(provider.commandsRoot), path.resolve(installedCommands));
+      assert.equal(path.resolve(provider.agentsRoot), path.resolve(installedAgents));
+    });
+
+    test('a partial installed corpus is not mixed with a complete marker provider', () => {
+      const installedCommands = path.join(cfgDir, 'gsd-core', 'commands', 'gsd');
+      fs.mkdirSync(installedCommands, { recursive: true });
+      fs.writeFileSync(path.join(installedCommands, 'gsd-test.md'), '# installed command\n');
+      const markerCommands = path.join(cfgDir, 'legacy-package', 'commands', 'gsd');
+      const markerAgents = path.join(cfgDir, 'legacy-package', 'agents');
+      fs.mkdirSync(markerCommands, { recursive: true });
+      fs.mkdirSync(markerAgents, { recursive: true });
+      fs.writeFileSync(path.join(markerCommands, 'gsd-test.md'), '# marker command\n');
+      fs.writeFileSync(path.join(markerAgents, 'gsd-test-agent.md'), '# marker agent\n');
+      fs.writeFileSync(path.join(cfgDir, '.gsd-source'), markerCommands + '\n');
+
+      const provider = resolveInstallSourceProvider(cfgDir, ['commands', 'agents']);
+      assert.equal(provider.kind, 'marker');
+      assert.equal(path.resolve(provider.commandsRoot), path.resolve(markerCommands));
+      assert.equal(path.resolve(provider.agentsRoot), path.resolve(markerAgents));
+    });
+
+    test('partial providers are not mixed when package fallback is disabled', () => {
+      const installedCommands = path.join(cfgDir, 'gsd-core', 'commands', 'gsd');
+      fs.mkdirSync(installedCommands, { recursive: true });
+      fs.writeFileSync(path.join(installedCommands, 'gsd-test.md'), '# installed command\n');
+
+      const markerCommands = path.join(cfgDir, 'legacy-package', 'commands', 'gsd');
+      fs.mkdirSync(markerCommands, { recursive: true });
+      fs.writeFileSync(path.join(markerCommands, 'gsd-test.md'), '# marker command\n');
+      fs.writeFileSync(path.join(cfgDir, '.gsd-source'), markerCommands + '\n');
+
+      assert.throws(
+        () => resolveInstallSourceProvider(cfgDir, ['commands', 'agents'], 'global', false),
+        /install or upgrade gsd-core/,
+      );
+    });
+
+    test('ordinary Runtime Surface staging never falls back to the source checkout package', () => {
+      const layout = resolveRuntimeArtifactLayout('claude', cfgDir, 'global');
+      const skills = layout.kinds.find((kind) => kind.kind === 'skills');
+      assert.ok(skills);
+      assert.throws(
+        () => skills.stage(PROFILE_CORE),
+        /install or upgrade gsd-core/,
+      );
+    });
+
+    test('manifest-expected missing corpus file fails closed without reusing its marker alias', () => {
+      const installedCommands = path.join(cfgDir, 'gsd-core', 'commands', 'gsd');
+      const installedAgents = path.join(cfgDir, 'gsd-core', 'agents');
+      fs.mkdirSync(installedCommands, { recursive: true });
+      fs.mkdirSync(installedAgents, { recursive: true });
+      fs.writeFileSync(path.join(installedCommands, 'gsd-test.md'), '# installed command\n');
+      fs.writeFileSync(path.join(installedAgents, 'gsd-test-agent.md'), '# installed agent\n');
+      fs.writeFileSync(path.join(cfgDir, 'gsd-file-manifest.json'), JSON.stringify({ files: {
+        'gsd-core/commands/gsd/gsd-test.md': '0'.repeat(64),
+        'gsd-core/agents/gsd-test-agent.md': '0'.repeat(64),
+        'gsd-core/agents/removed.md': '0'.repeat(64),
+      } }));
+      fs.writeFileSync(path.join(cfgDir, '.gsd-source'), installedCommands + '\n');
+
+      assert.throws(
+        () => resolveInstallSourceProvider(cfgDir, ['commands', 'agents'], 'global', false),
+        /install or upgrade gsd-core/,
+      );
+    });
+
+    test('a symlink inside the installed corpus is not a confined source', (t) => {
+      const installedCommands = path.join(cfgDir, 'gsd-core', 'commands', 'gsd');
+      const installedAgents = path.join(cfgDir, 'gsd-core', 'agents');
+      fs.mkdirSync(installedCommands, { recursive: true });
+      fs.mkdirSync(installedAgents, { recursive: true });
+      fs.writeFileSync(path.join(installedCommands, 'gsd-test.md'), '# installed command\n');
+      const outside = path.join(cfgDir, 'outside.md');
+      fs.writeFileSync(outside, '# outside\n');
+      try {
+        fs.symlinkSync(outside, path.join(installedAgents, 'gsd-test-agent.md'));
+      } catch (error) {
+        t.skip(`symlink creation unavailable: ${error.code || error.message}`);
+        return;
+      }
+
+      assert.throws(
+        () => resolveInstallSourceProvider(cfgDir, ['commands', 'agents'], 'global', false),
+        /install or upgrade gsd-core/,
+      );
+      assert.strictEqual(fs.readFileSync(outside, 'utf8'), '# outside\n');
     });
   });
 });
@@ -1054,8 +1159,7 @@ describe('#2624 .gsd-source marker is rewritten before staging reads it', () => 
     cleanup(tmpRoot);
   });
 
-  // The current package's commands/gsd — what the marker MUST point at after install.
-  const CURRENT_SOURCE = path.join(REPO_ROOT, 'commands', 'gsd');
+  const installedSource = (claudeDir) => path.join(claudeDir, 'gsd-core', 'commands', 'gsd');
 
   test('claude-global install overwrites a stale .gsd-source marker before staging reads it', (t) => {
     const claudeDir = path.join(tmpRoot, '.claude');
@@ -1090,8 +1194,8 @@ describe('#2624 .gsd-source marker is rewritten before staging reads it', () => 
     const markerPath = path.join(claudeDir, '.gsd-source');
     assert.ok(fs.existsSync(markerPath), 'marker must exist after install');
     const finalMarker = path.resolve(fs.readFileSync(markerPath, 'utf8').trim());
-    assert.equal(finalMarker, path.resolve(CURRENT_SOURCE),
-      `final marker must point at the current package source, not ${finalMarker}`);
+    assert.equal(finalMarker, path.resolve(installedSource(claudeDir)),
+      `final marker must point at the installed current-version corpus, not ${finalMarker}`);
 
     // The decisive assertion: staging must NEVER have resolved the stale source. Before the
     // fix, at least one staging resolution returned the stale path (read before rewrite).
@@ -1112,8 +1216,8 @@ describe('#2624 .gsd-source marker is rewritten before staging reads it', () => 
     const resolved = fs.readFileSync(markerPath, 'utf8').trim();
     assert.equal(
       path.resolve(resolved),
-      path.resolve(CURRENT_SOURCE),
-      'fresh install marker must point at the current package source',
+      path.resolve(installedSource(claudeDir)),
+      'fresh install marker must point at the installed corpus',
     );
   });
 
@@ -1132,8 +1236,8 @@ describe('#2624 .gsd-source marker is rewritten before staging reads it', () => 
     const resolved = fs.readFileSync(markerPath, 'utf8').trim();
     assert.equal(
       path.resolve(resolved),
-      path.resolve(CURRENT_SOURCE),
-      'ghost marker must be rewritten to the current package source',
+      path.resolve(installedSource(claudeDir)),
+      'ghost marker must be rewritten to the installed corpus',
     );
   });
 });
