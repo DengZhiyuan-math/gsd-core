@@ -249,6 +249,150 @@ describe('installRuntimeArtifacts — durable Runtime Surface corpus (#4132)', (
     assert.strictEqual(fs.readFileSync(path.join(commandsDir, 'unknown-neighbour.md'), 'utf8'), '# preserve\n');
   });
 
+  test('a partial corpus copy failure is rejected until a later install repairs it', (t) => {
+    const configDir = createTempDir('gsd-corpus-copy-failure-');
+    t.after(() => cleanup(configDir));
+    sandboxHome(t, configDir);
+    const agentsDestination = path.join(configDir, 'gsd-core', 'agents');
+    const originalCpSync = fs.cpSync;
+    t.mock.method(fs, 'cpSync', (source, destination, options) => {
+      if (destination === agentsDestination) {
+        fs.mkdirSync(destination, { recursive: true });
+        fs.writeFileSync(path.join(destination, 'gsd-planner.md'), '# partial agent\n');
+        throw new Error('injected corpus copy failure');
+      }
+      return originalCpSync(source, destination, options);
+    });
+
+    assert.throws(
+      () => installRuntimeArtifacts('codex', configDir, 'global', RESOLVED_CORE),
+      /injected corpus copy failure/,
+    );
+    const incompleteLayout = resolveRuntimeArtifactLayout('codex', configDir, 'global');
+    assert.throws(
+      () => incompleteLayout.kinds.find((kind) => kind.kind === 'skills').stage(RESOLVED_CORE),
+      /install or upgrade gsd-core/,
+    );
+
+    t.mock.restoreAll();
+    installRuntimeArtifacts('codex', configDir, 'global', RESOLVED_CORE);
+    assert.deepStrictEqual(
+      snapshot2362Dir(agentsDestination),
+      snapshot2362Dir(path.join(__dirname, '..', 'agents')),
+      'a later install must heal the partial agents corpus',
+    );
+  });
+
+  test('an unreadable prior manifest preserves unproven neighbours while refreshing canonical bytes', (t) => {
+    const configDir = createTempDir('gsd-corpus-manifest-read-failure-');
+    t.after(() => cleanup(configDir));
+    sandboxHome(t, configDir);
+    const commandsDir = path.join(configDir, 'gsd-core', 'commands', 'gsd');
+    fs.mkdirSync(commandsDir, { recursive: true });
+    const canonicalName = fs.readdirSync(path.join(__dirname, '..', 'commands', 'gsd'))
+      .find((name) => name.endsWith('.md'));
+    assert.ok(canonicalName);
+    fs.writeFileSync(path.join(commandsDir, canonicalName), '# corrupted\n');
+    fs.writeFileSync(path.join(commandsDir, 'unproven-neighbour.md'), '# preserve\n');
+    const manifestPath = path.join(configDir, 'gsd-file-manifest.json');
+    fs.writeFileSync(manifestPath, JSON.stringify({ files: {
+      'gsd-core/commands/gsd/unproven-neighbour.md': '0'.repeat(64),
+    } }));
+
+    const originalReadFileSync = fs.readFileSync;
+    t.mock.method(fs, 'readFileSync', (filePath, ...args) => {
+      if (filePath === manifestPath) throw new Error('injected manifest read failure');
+      return originalReadFileSync(filePath, ...args);
+    });
+
+    installRuntimeArtifacts('codex', configDir, 'global', RESOLVED_CORE);
+    assert.equal(
+      fs.readFileSync(path.join(commandsDir, canonicalName), 'utf8'),
+      fs.readFileSync(path.join(__dirname, '..', 'commands', 'gsd', canonicalName), 'utf8'),
+    );
+    assert.equal(
+      fs.readFileSync(path.join(commandsDir, 'unproven-neighbour.md'), 'utf8'),
+      '# preserve\n',
+      'an unreadable manifest provides no ownership proof for deletion',
+    );
+  });
+
+  test('a stale corpus removal failure leaves a resolver-rejected corpus', (t) => {
+    const configDir = createTempDir('gsd-corpus-remove-failure-');
+    t.after(() => cleanup(configDir));
+    sandboxHome(t, configDir);
+    const commandsDir = path.join(configDir, 'gsd-core', 'commands', 'gsd');
+    const agentsDir = path.join(configDir, 'gsd-core', 'agents');
+    fs.mkdirSync(commandsDir, { recursive: true });
+    fs.mkdirSync(agentsDir, { recursive: true });
+    const stalePath = path.join(commandsDir, 'removed-by-4132-test.md');
+    fs.writeFileSync(stalePath, '# stale\n');
+    fs.writeFileSync(path.join(agentsDir, 'gsd-planner.md'), '# stale agent\n');
+    const manifestPath = path.join(configDir, 'gsd-file-manifest.json');
+    const manifestBytes = JSON.stringify({ files: {
+      'gsd-core/commands/gsd/removed-by-4132-test.md': '0'.repeat(64),
+      'gsd-core/agents/gsd-planner.md': '0'.repeat(64),
+    } });
+    fs.writeFileSync(manifestPath, manifestBytes);
+
+    const originalRmSync = fs.rmSync;
+    t.mock.method(fs, 'rmSync', (target, options) => {
+      if (target === stalePath) throw new Error('injected stale corpus removal failure');
+      // eslint-disable-next-line local/no-raw-rmsync-in-tests -- delegate non-target production writes; fixture cleanup still uses cleanup().
+      return originalRmSync(target, options);
+    });
+
+    assert.throws(
+      () => installRuntimeArtifacts('codex', configDir, 'global', RESOLVED_CORE),
+      /injected stale corpus removal failure/,
+    );
+    assert.equal(fs.readFileSync(manifestPath, 'utf8'), manifestBytes, 'failed provisioning must not claim a new manifest');
+    const incompleteLayout = resolveRuntimeArtifactLayout('codex', configDir, 'global');
+    assert.throws(
+      () => incompleteLayout.kinds.find((kind) => kind.kind === 'skills').stage(RESOLVED_CORE),
+      /install or upgrade gsd-core/,
+    );
+  });
+
+  test('an empty-parent prune failure leaves a resolver-rejected corpus', (t) => {
+    const configDir = createTempDir('gsd-corpus-prune-failure-');
+    t.after(() => cleanup(configDir));
+    sandboxHome(t, configDir);
+    const commandsDir = path.join(configDir, 'gsd-core', 'commands', 'gsd');
+    const agentsDir = path.join(configDir, 'gsd-core', 'agents');
+    const staleParent = path.join(commandsDir, 'retired');
+    const stalePath = path.join(staleParent, 'removed-by-4132-test.md');
+    fs.mkdirSync(staleParent, { recursive: true });
+    fs.mkdirSync(agentsDir, { recursive: true });
+    fs.writeFileSync(stalePath, '# stale\n');
+    fs.writeFileSync(path.join(agentsDir, 'gsd-planner.md'), '# stale agent\n');
+    const manifestPath = path.join(configDir, 'gsd-file-manifest.json');
+    const manifestBytes = JSON.stringify({ files: {
+      'gsd-core/commands/gsd/retired/removed-by-4132-test.md': '0'.repeat(64),
+      'gsd-core/agents/gsd-planner.md': '0'.repeat(64),
+    } });
+    fs.writeFileSync(manifestPath, manifestBytes);
+
+    const originalRmdirSync = fs.rmdirSync;
+    t.mock.method(fs, 'rmdirSync', (target, options) => {
+      if (target === staleParent) throw new Error('injected corpus parent prune failure');
+      return originalRmdirSync(target, options);
+    });
+
+    assert.throws(
+      () => installRuntimeArtifacts('codex', configDir, 'global', RESOLVED_CORE),
+      /injected corpus parent prune failure/,
+    );
+    assert.equal(fs.existsSync(stalePath), false, 'owned stale file was removed before parent pruning failed');
+    assert.equal(fs.existsSync(staleParent), true, 'failed empty parent removal must leave the directory in place');
+    assert.equal(fs.readFileSync(manifestPath, 'utf8'), manifestBytes, 'failed provisioning must not claim a new manifest');
+    const incompleteLayout = resolveRuntimeArtifactLayout('codex', configDir, 'global');
+    assert.throws(
+      () => incompleteLayout.kinds.find((kind) => kind.kind === 'skills').stage(RESOLVED_CORE),
+      /install or upgrade gsd-core/,
+    );
+  });
+
   for (const runtime of ['codex', 'claude']) {
     test(`full global ${runtime} manifest covers every installed corpus file with its hash`, (t) => {
       const installed = runMinimalInstall({ runtime, scope: 'global' });

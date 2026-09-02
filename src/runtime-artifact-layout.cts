@@ -24,6 +24,10 @@ import os from 'node:os';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 import installFsAdapter = require('./install-fs-adapter.cjs');
 const { installFs, mkInstallTempDir } = installFsAdapter;
+// Reuse the install manifest's existing parser and streamed SHA-256
+// classification instead of deriving a second integrity implementation here.
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+import installerMigrations = require('./installer-migrations.cjs');
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 import installProfiles = require('./install-profiles.cjs');
 const {
@@ -196,14 +200,12 @@ function installedManifestIsComplete(
 ): boolean {
   const io = installFs();
   const manifestPath = path.join(runtimeConfigDir, 'gsd-file-manifest.json');
-  if (!io.existsSync(manifestPath)) return true;
+  if (!io.existsSync(manifestPath)) return false;
 
   try {
-    const parsed: unknown = JSON.parse(io.readFileSync(manifestPath, 'utf8'));
-    if (typeof parsed !== 'object' || parsed === null || !('files' in parsed)) return false;
-    const files = (parsed as { files?: unknown }).files;
-    if (typeof files !== 'object' || files === null) return false;
-    const keys = Object.keys(files);
+    const manifest = installerMigrations.readInstallManifest(runtimeConfigDir);
+    if (manifest.manifestVersion === null) return false;
+    const keys = Object.keys(manifest.files);
     const prefixes: string[] = [];
     if (required.has('commands')) prefixes.push('gsd-core/commands/gsd/');
     if (required.has('agents')) prefixes.push('gsd-core/agents/');
@@ -219,7 +221,9 @@ function installedManifestIsComplete(
         if (!candidate.startsWith(root + path.sep)) return false;
         const stat = io.lstatSync(candidate);
         if (!stat.isFile() || stat.isSymbolicLink()) return false;
-        io.readFileSync(candidate);
+        if (installerMigrations.classifyArtifact(runtimeConfigDir, key, manifest).classification !== 'managed-pristine') {
+          return false;
+        }
       }
     }
     return true;

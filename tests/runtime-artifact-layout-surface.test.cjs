@@ -17,6 +17,7 @@ const { loadSkillsManifest, writeActiveProfile, resolveProfile } = require('../g
 const { resolveRuntimeArtifactLayout, resolveRuntimeArtifactLayoutForInstall } = require('../gsd-core/bin/lib/runtime-artifact-layout.cjs');
 const { CLUSTERS, allClusteredSkills } = require('../gsd-core/bin/lib/clusters.cjs');
 const { createTempDir, cleanup, sandboxHome } = require('./helpers.cjs');
+const { runMinimalInstall } = require('./helpers/install-shared.cjs');
 
 const REAL_COMMANDS_DIR = path.join(__dirname, '..', 'commands', 'gsd');
 
@@ -561,6 +562,41 @@ describe('applySurface', () => {
     assert.throws(() => applySurface(root, layout, new Map([['alpha', []], ['beta', []]])), /later stage failed/);
     assert.equal(fs.readFileSync(path.join(firstDest, 'gsd-alpha.md'), 'utf8'), 'old alpha\n');
     assert.equal(fs.readFileSync(path.join(secondDest, 'gsd-beta.md'), 'utf8'), 'old beta\n');
+    assert.equal(fs.readFileSync(path.join(root, '.gsd-surface.json'), 'utf8'), oldSurface);
+  });
+
+  test('#4132: a hash-mismatched installed corpus leaves exact all-old state and artifacts', (t) => {
+    const root = createTempDir('gsd-surface-corrupt-corpus-');
+    t.after(() => cleanup(root));
+    const installedCommands = path.join(root, 'gsd-core', 'commands', 'gsd');
+    const installedAgents = path.join(root, 'gsd-core', 'agents');
+    fs.mkdirSync(installedCommands, { recursive: true });
+    fs.mkdirSync(installedAgents, { recursive: true });
+    fs.writeFileSync(path.join(installedCommands, 'help.md'), '# corrupted command\n');
+    fs.writeFileSync(path.join(installedAgents, 'gsd-planner.md'), '# corrupted agent\n');
+    fs.writeFileSync(path.join(root, 'gsd-file-manifest.json'), JSON.stringify({ files: {
+      'gsd-core/commands/gsd/help.md': '0'.repeat(64),
+      'gsd-core/agents/gsd-planner.md': '0'.repeat(64),
+    } }));
+
+    const skillPath = path.join(root, 'skills', 'gsd-help', 'SKILL.md');
+    const agentPath = path.join(root, 'agents', 'gsd-planner.md');
+    fs.mkdirSync(path.dirname(skillPath), { recursive: true });
+    fs.mkdirSync(path.dirname(agentPath), { recursive: true });
+    fs.writeFileSync(skillPath, 'old skill\n');
+    fs.writeFileSync(agentPath, 'old agent\n');
+    const oldState = { baseProfile: 'full', disabledClusters: [], explicitAdds: [], explicitRemoves: [] };
+    const candidate = { ...oldState, explicitRemoves: ['help'] };
+    const oldSurface = surfaceBytesForTest(oldState);
+    fs.writeFileSync(path.join(root, '.gsd-surface.json'), oldSurface);
+
+    const layout = resolveRuntimeArtifactLayout('claude', root, 'global');
+    assert.throws(
+      () => applySurface(root, layout, realManifest(), CLUSTERS, undefined, { surfaceState: candidate }),
+      /install or upgrade gsd-core/,
+    );
+    assert.equal(fs.readFileSync(skillPath, 'utf8'), 'old skill\n');
+    assert.equal(fs.readFileSync(agentPath, 'utf8'), 'old agent\n');
     assert.equal(fs.readFileSync(path.join(root, '.gsd-surface.json'), 'utf8'), oldSurface);
   });
 
@@ -1540,15 +1576,12 @@ describe('installOpencodeFamilySkills destination parity (#2911 sibling coverage
 // flat layout is preserved (not re-nested) rather than a nested one.
 describe('issue-69: applySurface preserves nested skill layout (no re-flatten)', () => {
   test('cline global full: applySurface keeps 6 router dirs and nested gsd-ns-manage/skills/help/SKILL.md', (t) => {
-    process.env.GSD_TEST_MODE = '1';
-    const { installRuntimeArtifacts } = require('../gsd-core/bin/lib/install-engine.cjs');
-    const dir = tmpDir('gsd-69-surface-');
-    t.after(() => { try { cleanup(dir); } catch { /* best-effort */ } });
+    const installed = runMinimalInstall({ runtime: 'cline', scope: 'global' });
+    const dir = installed.configDir;
+    t.after(() => { try { cleanup(installed.root); } catch { /* best-effort */ } });
 
     // Step 1: full install
     const manifest = loadSkillsManifest(REAL_COMMANDS_DIR);
-    const resolved = resolveProfile({ modes: ['full'], manifest });
-    installRuntimeArtifacts('cline', dir, 'global', resolved);
 
     const skillsDir = path.join(dir, 'skills');
 
@@ -1592,14 +1625,11 @@ describe('issue-69: applySurface preserves nested skill layout (no re-flatten)',
 
   // #924 companion: Claude must use FLAT layout and applySurface must NOT re-nest it.
   test('claude global full: install produces flat layout and applySurface preserves it (#924)', (t) => {
-    process.env.GSD_TEST_MODE = '1';
-    const { installRuntimeArtifacts } = require('../gsd-core/bin/lib/install-engine.cjs');
-    const dir = tmpDir('gsd-924-69-');
-    t.after(() => { try { cleanup(dir); } catch { /* best-effort */ } });
+    const installed = runMinimalInstall({ runtime: 'claude', scope: 'global' });
+    const dir = installed.configDir;
+    t.after(() => { try { cleanup(installed.root); } catch { /* best-effort */ } });
 
     const manifest = loadSkillsManifest(REAL_COMMANDS_DIR);
-    const resolved = resolveProfile({ modes: ['full'], manifest });
-    installRuntimeArtifacts('claude', dir, 'global', resolved);
 
     const skillsDir = path.join(dir, 'skills');
 

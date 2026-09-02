@@ -21,6 +21,7 @@ const { test, describe, beforeEach, afterEach, mock } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('node:crypto');
 
 const { resolveRuntimeArtifactLayout, resolveRuntimeArtifactLayoutForInstall, findInstallSourceRoot } = require('../gsd-core/bin/lib/runtime-artifact-layout.cjs');
 const capabilityRegistry = require('../gsd-core/bin/lib/capability-registry.cjs');
@@ -1020,8 +1021,14 @@ describe('#1477 .gsd-source marker provisioning', () => {
       const installedAgents = path.join(cfgDir, 'gsd-core', 'agents');
       fs.mkdirSync(installedCommands, { recursive: true });
       fs.mkdirSync(installedAgents, { recursive: true });
-      fs.writeFileSync(path.join(installedCommands, 'help.md'), '# installed command\n');
-      fs.writeFileSync(path.join(installedAgents, 'gsd-planner.md'), '# installed agent\n');
+      const installedCommandPath = path.join(installedCommands, 'help.md');
+      const installedAgentPath = path.join(installedAgents, 'gsd-planner.md');
+      fs.writeFileSync(installedCommandPath, '# installed command\n');
+      fs.writeFileSync(installedAgentPath, '# installed agent\n');
+      fs.writeFileSync(path.join(cfgDir, 'gsd-file-manifest.json'), JSON.stringify({ files: {
+        'gsd-core/commands/gsd/help.md': crypto.createHash('sha256').update(fs.readFileSync(installedCommandPath)).digest('hex'),
+        'gsd-core/agents/gsd-planner.md': crypto.createHash('sha256').update(fs.readFileSync(installedAgentPath)).digest('hex'),
+      } }));
 
       const markerCommands = path.join(cfgDir, 'legacy-package', 'commands', 'gsd');
       const markerAgents = path.join(cfgDir, 'legacy-package', 'agents');
@@ -1083,6 +1090,69 @@ describe('#1477 .gsd-source marker provisioning', () => {
         () => skills.stage(PROFILE_CORE),
         /install or upgrade gsd-core/,
       );
+    });
+
+    test('an installed corpus without a manifest is not a working fallback', () => {
+      const installedCommands = path.join(cfgDir, 'gsd-core', 'commands', 'gsd');
+      const installedAgents = path.join(cfgDir, 'gsd-core', 'agents');
+      fs.mkdirSync(installedCommands, { recursive: true });
+      fs.mkdirSync(installedAgents, { recursive: true });
+      fs.writeFileSync(path.join(installedCommands, 'help.md'), '# unverified command\n');
+      fs.writeFileSync(path.join(installedAgents, 'gsd-planner.md'), '# unverified agent\n');
+
+      const layout = resolveRuntimeArtifactLayout('claude', cfgDir, 'global');
+      assert.throws(
+        () => layout.kinds.find((kind) => kind.kind === 'skills').stage(PROFILE_CORE),
+        /install or upgrade gsd-core/,
+      );
+    });
+
+    test('an installed corpus whose bytes do not match its manifest is not a working fallback', () => {
+      const installedCommands = path.join(cfgDir, 'gsd-core', 'commands', 'gsd');
+      const installedAgents = path.join(cfgDir, 'gsd-core', 'agents');
+      fs.mkdirSync(installedCommands, { recursive: true });
+      fs.mkdirSync(installedAgents, { recursive: true });
+      fs.writeFileSync(path.join(installedCommands, 'help.md'), '# corrupted command\n');
+      fs.writeFileSync(path.join(installedAgents, 'gsd-planner.md'), '# corrupted agent\n');
+      fs.writeFileSync(path.join(cfgDir, 'gsd-file-manifest.json'), JSON.stringify({ files: {
+        'gsd-core/commands/gsd/help.md': '0'.repeat(64),
+        'gsd-core/agents/gsd-planner.md': '0'.repeat(64),
+      } }));
+
+      const layout = resolveRuntimeArtifactLayout('claude', cfgDir, 'global');
+      assert.throws(
+        () => layout.kinds.find((kind) => kind.kind === 'skills').stage(PROFILE_CORE),
+        /install or upgrade gsd-core/,
+      );
+    });
+
+    test('a hash-mismatched installed corpus falls back to an independent complete marker provider', (t) => {
+      const installedCommands = path.join(cfgDir, 'gsd-core', 'commands', 'gsd');
+      const installedAgents = path.join(cfgDir, 'gsd-core', 'agents');
+      fs.mkdirSync(installedCommands, { recursive: true });
+      fs.mkdirSync(installedAgents, { recursive: true });
+      fs.writeFileSync(path.join(installedCommands, 'help.md'), '# corrupted command\n');
+      fs.writeFileSync(path.join(installedAgents, 'gsd-planner.md'), '# corrupted agent\n');
+      fs.writeFileSync(path.join(cfgDir, 'gsd-file-manifest.json'), JSON.stringify({ files: {
+        'gsd-core/commands/gsd/help.md': '0'.repeat(64),
+        'gsd-core/agents/gsd-planner.md': '0'.repeat(64),
+      } }));
+
+      const markerCommands = path.join(cfgDir, 'legacy-package', 'commands', 'gsd');
+      const markerAgents = path.join(cfgDir, 'legacy-package', 'agents');
+      fs.mkdirSync(markerCommands, { recursive: true });
+      fs.mkdirSync(markerAgents, { recursive: true });
+      fs.writeFileSync(path.join(markerCommands, 'help.md'), '# marker command\n');
+      fs.writeFileSync(path.join(markerAgents, 'gsd-planner.md'), '# marker agent\n');
+      fs.writeFileSync(path.join(cfgDir, '.gsd-source'), markerCommands + '\n');
+
+      const layout = resolveRuntimeArtifactLayout('claude', cfgDir, 'global');
+      const stagedSkills = layout.kinds.find((kind) => kind.kind === 'skills').stage(PROFILE_CORE);
+      const stagedAgents = layout.kinds.find((kind) => kind.kind === 'agents').stage(PROFILE_CORE);
+      t.after(() => cleanup(stagedSkills));
+      t.after(() => cleanup(stagedAgents));
+      assert.match(fs.readFileSync(path.join(stagedSkills, 'gsd-help', 'SKILL.md'), 'utf8'), /marker command/);
+      assert.match(fs.readFileSync(path.join(stagedAgents, 'gsd-planner.md'), 'utf8'), /marker agent/);
     });
 
     test('manifest-expected missing corpus file fails closed without reusing its marker alias', () => {
