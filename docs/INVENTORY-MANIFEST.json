@@ -369,7 +369,6 @@
       "decisions.cjs",
       "docs.cjs",
       "drift.cjs",
-      "durable-fs.cjs",
       "edge-probe.cjs",
       "embedding-adapter.cjs",
       "estimate-cli.cjs",

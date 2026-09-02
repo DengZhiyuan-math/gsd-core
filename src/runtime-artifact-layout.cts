@@ -299,6 +299,10 @@ function resolveSourceProvider(
   }
 
   if (authority === 'installer') {
+    if (runtimeConfigDir) {
+      const marker = markerProvider(runtimeConfigDir);
+      if (marker && providerHasRequiredClasses(marker, required, true)) return marker;
+    }
     const packaged = packageProvider(required);
     if (packaged) return packaged;
     throw new Error(
@@ -935,10 +939,10 @@ function resolveRuntimeArtifactLayoutFromRegistry(
   return resolveRuntimeArtifactLayoutInternal(registry, runtime, configDir, scope, capabilityRegistry, false);
 }
 
-/** Installer-only variant: eagerly freezes the executing package as the source
- * provider before provisioning mutates the installed corpus. Keeping this as a
- * separate entry point preserves resolveRuntimeArtifactLayout's placement-only,
- * no-I/O resolution contract (ADR-3660). */
+/** Installer-only variant: eagerly freezes one complete compatibility-marker
+ * or executing-package provider before provisioning mutates the installed
+ * corpus. Keeping this separate preserves resolveRuntimeArtifactLayout's
+ * placement-only, no-I/O resolution contract (ADR-3660). */
 function resolveRuntimeArtifactLayoutForInstall(
   runtime: string,
   configDir: string,
@@ -954,7 +958,7 @@ function resolveRuntimeArtifactLayoutInternal(
   configDir: string,
   scope: 'local' | 'global',
   capabilityRegistry: CapabilityRegistryForSkills | undefined,
-  freezePackageProvider: boolean,
+  freezeInstallerProvider: boolean,
 ): Layout {
   if (typeof configDir !== 'string' || configDir === '') {
     throw new TypeError('configDir must be a non-empty string');
@@ -970,9 +974,10 @@ function resolveRuntimeArtifactLayoutInternal(
 
   const entries: ArtifactKindDescriptor[] = desc[scope] ?? [];
   const required = requiredRuntimeSurfaceSourceClasses(entries);
-  // Freeze the package provider only when the installer layout is resolved.
-  // Installers may provision
-  // the durable installed corpus between layout resolution and stage(), and
+  // Installer layouts freeze one complete provider: a compatibility marker
+  // when explicitly configured, otherwise the executing package. Installers
+  // may provision the durable installed corpus between layout resolution and
+  // stage(), and
   // that write must not silently change which version this already-resolved
   // plan reads. This also preserves the legacy .gsd-source contract for
   // callers that deliberately supplied a complete marker before resolving.
@@ -985,8 +990,8 @@ function resolveRuntimeArtifactLayoutInternal(
     runtimeConfigDir: configDir,
     scope,
     required,
-    authority: freezePackageProvider ? 'installer' : scope === 'local' ? 'compatible' : 'runtime',
-    provider: required.size > 0 && freezePackageProvider
+    authority: freezeInstallerProvider ? 'installer' : scope === 'local' ? 'compatible' : 'runtime',
+    provider: required.size > 0 && freezeInstallerProvider
       ? resolveSourceProvider(configDir, required, scope, 'installer')
       : undefined,
   };

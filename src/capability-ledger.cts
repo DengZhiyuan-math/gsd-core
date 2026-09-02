@@ -5,7 +5,7 @@
  * what each capability install wrote. Serves as the atomic commit point and
  * reconciliation basis for Phase 4 upgrade/remove operations.
  *
- * Imports node:fs/node:path plus the shared durable-filesystem leaf.
+ * LEAF MODULE — imports ONLY: node:fs, node:path, node:crypto. No other src/ imports.
  *
  * Exports:
  *   readLedger(runtimeDir)        — structural-validated read, never throws
@@ -23,9 +23,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-// eslint-disable-next-line @typescript-eslint/no-require-imports -- export= CommonJS leaf
-import durableFs = require('./durable-fs.cjs');
-const { durableWriteFileSync } = durableFs;
+import crypto from 'node:crypto';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -503,15 +501,141 @@ function readLedgerStrict(runtimeDir: string): LedgerFile | null {
   );
 }
 
+/** W-1: rename errnos that are transient on Windows (AV scanner / indexer holding a brief lock). */
+const RENAME_RETRY_ERRNOS = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const RENAME_MAX_ATTEMPTS = 3;
+const RENAME_RETRY_BACKOFF_MS = 50;
+
+/** Synchronous best-effort backoff sleep (Atomics.wait — same idiom as io.cts). */
+let _renameSleepBuf: Int32Array | null = null;
+function renameBackoff(): void {
+  if (_renameSleepBuf === null) _renameSleepBuf = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(_renameSleepBuf, 0, 0, RENAME_RETRY_BACKOFF_MS);
+}
+
+/** Errnos from a directory fsync that are tolerated (platforms/filesystems disallowing dir fsync). */
+const DIR_FSYNC_TOLERATED_ERRNOS = new Set(['EISDIR', 'EPERM', 'EINVAL', 'EBADF']);
 
 /**
- * Write the ledger through the shared strict temp-write/fsync/rename seam.
- * Ledger serialization remains owned here; filesystem durability does not.
+ * fsync the directory CONTAINING `dest` so the just-completed rename is durable across a power loss
+ * (DUR-2). Some platforms/filesystems disallow fsync on a directory fd (EISDIR/EPERM/EINVAL/EBADF) —
+ * those are tolerated (best-effort, swallowed). Finding 4: any OTHER errno (e.g. EIO — a real
+ * storage error) is RETHROWN as a clear durability-uncertain error rather than silently swallowed;
+ * the rename may already be visible, so the caller must NOT claim success when durability could not
+ * be confirmed. The directory fd is always closed (finally).
+ */
+function fsyncContainingDir(dest: string): void {
+  let dirFd: number | null = null;
+  try {
+    dirFd = fs.openSync(path.dirname(dest), 'r');
+    fs.fsyncSync(dirFd);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== undefined && !DIR_FSYNC_TOLERATED_ERRNOS.has(code)) {
+      // Real storage error (e.g. EIO): the rename may already be visible but its durability could
+      // NOT be confirmed. Rethrow rather than silently claim success (finding 4).
+      throw new Error(
+        `Directory fsync of "${path.dirname(dest)}" failed (${code}); durability of the ledger ` +
+        `rename could NOT be confirmed: ${(err as Error).message}`,
+      );
+    }
+    /* tolerated errno (or no code) — best-effort: a missing dir-fsync only weakens durability */
+  } finally {
+    if (dirFd !== null) { try { fs.closeSync(dirFd); } catch { /* best-effort */ } }
+  }
+}
+
+/**
+ * Write the ledger atomically AND durably (tmp file in the same dir → fsync → close → rename →
+ * dir fsync, no truncating fallback). Using a local implementation rather than platformWriteSync
+ * so that a crash or power-loss mid-write cannot produce a zero-byte / truncated ledger — the
+ * corrupt file that LEDGER-1 mishandled (ADR-1244 D4 fix).
+ *
+ * Durability sequence (DUR-1 / DUR-2):
+ *   1. writeFileSync(fd, content)  — full-buffer write (no short-writes).
+ *   2. fsyncSync(fd)               — flush the file's bytes to stable storage BEFORE the rename;
+ *                                    otherwise a power-loss AFTER a successful rename can leave a
+ *                                    zero/partial ledger (total loss). If fsync throws, the temp is
+ *                                    unlinked and the error rethrown (treated as a write failure) —
+ *                                    we NEVER rename a possibly-unflushed file live.
+ *   3. closeSync(fd)               — a close error can also signal delayed-writeback failure;
+ *                                    unlink the temp and rethrow before the rename.
+ *   4. renameSync(tmp, dest)       — atomic install (retried on transient Windows AV locks, W-1).
+ *   5. fsyncSync(dirname fd)       — make the rename itself durable (DUR-2).
+ *
+ * Security hardening (adversarial re-review):
+ *   - Temp path includes a random nonce (not just pid) to avoid predictable names and resist
+ *     collision between concurrent processes.
+ *   - Temp file is created with the exclusive `wx` flag (O_EXCL) so a pre-planted symlink at the
+ *     same path cannot redirect the write to another file.
+ *   - On any failure (write, fsync, close, or rename) the temp file is cleaned up before
+ *     rethrowing, and the primary error is always preserved (finding 13).
  */
 function writeLedger(runtimeDir: string, ledger: LedgerFile): void {
   const filePath = path.join(runtimeDir, LEDGER_FILE_NAME);
   const content = JSON.stringify(ledger, null, 2) + '\n';
-  durableWriteFileSync(filePath, content);
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  // Unique nonce in the name prevents predictable-path attacks; wx (O_EXCL) prevents
+  // a pre-existing symlink from silently redirecting the write.
+  const nonce = crypto.randomBytes(4).toString('hex');
+  const tmpPath = `${filePath}.tmp.${process.pid}-${nonce}`;
+  const fd = fs.openSync(tmpPath, 'wx'); // exclusive create — throws if already exists
+  let primaryErr: Error | null = null;
+  try {
+    // Write as a Buffer in one call to prevent short-writes (finding 6).
+    // fs.writeFileSync(fd, …) internally uses a write-all loop that flushes the
+    // entire buffer before returning, unlike a bare writeSync which may short-write.
+    fs.writeFileSync(fd, content);
+    // DUR-1: fsync the file's contents to stable storage BEFORE closing/renaming. Without this a
+    // power-loss after a successful rename can leave a zero/partial ledger → total loss.
+    fs.fsyncSync(fd);
+  } catch (err) {
+    primaryErr = err instanceof Error ? err : new Error(String(err));
+  } finally {
+    // closeSync can also throw (finding 2): a close error on the write fd can signal
+    // delayed-writeback failure, meaning the data may not have been durably committed
+    // to storage. In that case we must NOT install the possibly-unflushed temp as the
+    // live ledger — unlink it and rethrow the close error before the rename.
+    let closeErr: Error | null = null;
+    try { fs.closeSync(fd); } catch (err) { closeErr = err instanceof Error ? err : new Error(String(err)); }
+    // If the write OR fsync failed, always clean up and rethrow that error (DUR-1).
+    if (primaryErr !== null) {
+      try { fs.unlinkSync(tmpPath); } catch { /* best-effort — no orphan */ }
+      throw primaryErr;
+    }
+    // Write+fsync succeeded but close threw — unlink the possibly-unflushed temp and rethrow
+    // the close error. NEVER proceed to rename a potentially unflushed file (finding 2).
+    if (closeErr !== null) {
+      try { fs.unlinkSync(tmpPath); } catch { /* best-effort — no orphan */ }
+      throw closeErr;
+    }
+    // Write, fsync, and close all succeeded — fall through to rename.
+  }
+  // W-1: renameSync can transiently fail on Windows when an AV scanner / file indexer holds a
+  // brief lock (EPERM/EBUSY/EACCES). Retry a few times with a short backoff before giving up.
+  let renameErr: Error | null = null;
+  for (let attempt = 1; attempt <= RENAME_MAX_ATTEMPTS; attempt++) {
+    try {
+      fs.renameSync(tmpPath, filePath);
+      renameErr = null;
+      break;
+    } catch (err) {
+      renameErr = err instanceof Error ? err : new Error(String(err));
+      const code = (err as NodeJS.ErrnoException).code ?? '';
+      if (attempt < RENAME_MAX_ATTEMPTS && RENAME_RETRY_ERRNOS.has(code)) {
+        renameBackoff();
+        continue;
+      }
+      break;
+    }
+  }
+  if (renameErr !== null) {
+    // Clean up the orphaned temp file before rethrowing.
+    try { fs.unlinkSync(tmpPath); } catch { /* best-effort */ }
+    throw renameErr;
+  }
+  // DUR-2: make the rename durable by fsyncing the containing directory (best-effort).
+  fsyncContainingDir(filePath);
 }
 
 // ---------------------------------------------------------------------------

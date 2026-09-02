@@ -789,10 +789,8 @@ const {
 } = require(path.join(_gsdLibDir, 'installer-migration-report.cjs'));
 const {
   resolveRuntimeArtifactLayout,
-  resolveRuntimeArtifactLayoutForInstall,
 } = require(path.join(_gsdLibDir, 'runtime-artifact-layout.cjs'));
 const {
-  withSurfaceMutationLock,
   readSurface,
   resolveSurface,
 } = require(path.join(_gsdLibDir, 'surface.cjs'));
@@ -10435,20 +10433,6 @@ function install(isGlobal, runtime = DEFAULT_RUNTIME, options = {}) {
       ? process.cwd()
       : path.join(process.cwd(), dirName);
 
-  // Serialize the complete installer — including the gsd-core corpus refresh —
-  // with Runtime Surface writers. The recursive call is module-local and the
-  // marker prevents a second acquisition; install-engine's narrower lock is
-  // then re-entrant through the shared surface module.
-  if (options._surfaceLockHeld !== true) {
-    const _lockLayout = resolveRuntimeArtifactLayoutForInstall(runtime, targetDir, _installScopeId);
-    return withSurfaceMutationLock(
-      targetDir,
-      _lockLayout,
-      path.join(process.cwd(), '.planning', 'config.json'),
-      () => install(isGlobal, runtime, { ...options, _surfaceLockHeld: true }),
-    );
-  }
-
   // #3664: a --config-dir destination holding foreign agent files gets an
   // explicit install-time warning — never a silent Claude-shaped emit.
   if (isGlobal) {
@@ -10926,11 +10910,9 @@ function install(isGlobal, runtime = DEFAULT_RUNTIME, options = {}) {
   if (_isSkillsRuntime) {
     // Layout-driven install for skills-based runtimes (full and minimal modes)
     const scope = _installScopeId;
-    // #4132 S04: an upgrade must preserve and converge the already-committed
-    // Runtime Surface selection, not reinstall the broader profile and leave
-    // state claiming a narrower surface than the artifacts on disk. The
-    // installer owns the surface lock at this point and reconciliation already
-    // ran before this recursive install body began.
+    // Preserve an existing Runtime Surface selection during upgrades. The
+    // installer refreshes the source corpus first, then emits exactly the
+    // already-committed selection instead of widening it to the base profile.
     const _committedSurface = readSurface(targetDir);
     if (_committedSurface) {
       _resolvedProfile = resolveSurface(

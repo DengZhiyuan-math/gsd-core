@@ -33,7 +33,6 @@ import { posixNormalize } from './shell-command-projection.cjs';
 import { isPathConfined } from './external-descriptor-trust.cjs';
 import { ensureCommonJsMarker } from './commonjs-marker.cjs';
 import testHomeGuard = require('./real-home-guard.cjs');
-import surface = require('./surface.cjs');
 // #2874 (ADR-58 cleanup phase): the injectable fs seam for the
 // installRuntimeArtifacts call tree. `installFs()` resolves to real
 // `node:fs` unless a call is wrapped in `withInstallFs(deps.fs, ...)` —
@@ -1162,11 +1161,10 @@ function installRuntimeArtifacts(
       scope as 'global' | 'local',
       capabilityRegistry,
     );
-    const installWithResolvedLayout = (): any => {
-      // A removed descriptor kind is no longer visited by the layout loop, so it
-      // cannot prune its own previous output. Clean manifest-proven retired files
-      // before materializing the current layout (#2644).
-      retiredArtifactCleanup.pruneRetiredRuntimeArtifacts(runtime, configDir);
+    // A removed descriptor kind is no longer visited by the layout loop, so it
+    // cannot prune its own previous output. Clean manifest-proven retired files
+    // before materializing the current layout (#2644).
+    retiredArtifactCleanup.pruneRetiredRuntimeArtifacts(runtime, configDir);
 
     // Combined-family runtimes (OpenCode/Kilo, ADR-1239 / #2087): route through
     // the dedicated combined commands+skills+plugin orchestrator instead of the
@@ -1398,16 +1396,7 @@ function installRuntimeArtifacts(
       kinds: executedKinds,
       cleanup: cleanupResults,
       postSteps: { hermesBareStemCleanup, nativePlugin: nativePluginInstalled },
-      };
     };
-    // An injected install filesystem is an isolated adapter seam (used by the
-    // in-memory installer tests); acquiring a real-host lock for a destination
-    // that exists only in that adapter would escape the seam and coordinate the
-    // wrong filesystem. Production calls do not inject `deps.fs` and always use
-    // the shared surface lock.
-    return deps.fs
-      ? installWithResolvedLayout()
-      : surface.withSurfaceMutationLock(configDir, layout, undefined, installWithResolvedLayout);
   });
 }
 

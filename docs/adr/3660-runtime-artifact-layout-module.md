@@ -189,20 +189,3 @@ Qoder qualifies on all three criteria and is added as a layout-table entry, not 
 - **Converters:** `convertClaudeToQoderMarkdown`, `convertClaudeCommandToQoderSkill`, `convertClaudeAgentToQoderAgent` — the agent converter is subject to the contract above.
 
 **Path note:** since ADR-457's `.cts` migration, the canonical module source is `src/runtime-artifact-layout.cts` (built to `gsd-core/bin/lib/runtime-artifact-layout.cjs`); the runtime enumeration is owned by `src/runtime-homes.cts` and `src/runtime-config-adapter-registry.cts`. The original body above predates that move; paths read accordingly.
-
-## Amendment (2026-09-01): installation-owned re-staging source (#4132)
-
-The placement contract remains unchanged: `resolveRuntimeArtifactLayout(runtime,
-configDir, scope?, registry?)` still returns a layout without filesystem I/O, and
-source reads remain deferred to each kind's `stage` closure. Issue #4132 adds the
-separate installer-only `resolveRuntimeArtifactLayoutForInstall` entry point. It
-returns the same layout shape but eagerly freezes one complete executing-package
-source provider so provisioning the installation-owned
-`gsd-core/{commands/gsd,agents}` corpus cannot change the version selected by an
-already-resolved install plan. Runtime surface calls continue using the ordinary
-placement resolver; deployed staging selects one complete installed corpus or
-legacy compatibility-marker provider and fails closed when neither is usable.
-
-This amendment does not widen the canonical placement resolver and does not move
-content conversion into this module. It records the source-provider context that
-the existing stage closures now share for commands-plus-agents version parity.

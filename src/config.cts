@@ -701,59 +701,30 @@ function setConfigValues(
   const configPath = path.join(planningDir(cwd), 'config.json');
 
   return withPlanningLock(cwd, () => {
-    let oldBytes: string | null = null;
+    // Load existing config or start with empty object
+    let config: Record<string, unknown> = {};
     try {
       if (fs.existsSync(configPath)) {
-        oldBytes = fs.readFileSync(configPath, 'utf-8');
+        config = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as Record<string, unknown>;
       }
     } catch (err) {
       error('Failed to read config.json: ' + (err as Error).message, ERROR_REASON.CONFIG_PARSE_FAILED);
     }
 
-    const candidate = (() => {
-      try {
-        return transformConfigValues(oldBytes, entries);
-      } catch (err) {
-        error('Failed to read config.json: ' + (err as Error).message, ERROR_REASON.CONFIG_PARSE_FAILED);
-        throw err;
-      }
-    })();
+    const results: SetConfigValueResult[] = [];
+    for (const entry of entries) {
+      const previousValue = _setNestedValue(config, entry.keyPath, entry.value);
+      results.push({ updated: true, key: entry.keyPath, value: entry.value, previousValue });
+    }
 
+    // Write back once for all entries
     try {
-      platformWriteSync(configPath, candidate.bytes);
-      return { updated: true, results: candidate.results };
+      platformWriteSync(configPath, JSON.stringify(config, null, 2));
+      return { updated: true, results };
     } catch (err) {
       error('Failed to write config.json: ' + (err as Error).message);
     }
   }) as { updated: boolean; results: SetConfigValueResult[] };
-}
-
-function transformConfigValues(
-  oldBytes: string | null,
-  entries: Array<{ keyPath: string; value: unknown }>,
-): { bytes: string; results: SetConfigValueResult[] } {
-  const config = oldBytes === null || oldBytes === ''
-    ? {}
-    : JSON.parse(oldBytes) as Record<string, unknown>;
-  const results = entries.map((entry) => ({
-    updated: true,
-    key: entry.keyPath,
-    value: entry.value,
-    previousValue: _setNestedValue(config, entry.keyPath, entry.value),
-  }));
-  return { bytes: JSON.stringify(config, null, 2), results };
-}
-
-/**
- * Pure candidate renderer for callers that commit planning config as one
- * participant in a wider state-last transaction. It intentionally uses the
- * same nested-key transform and serialization as setConfigValues.
- */
-function renderConfigValuesCandidate(
-  oldBytes: string | null,
-  entries: Array<{ keyPath: string; value: unknown }>,
-): string {
-  return transformConfigValues(oldBytes, entries).bytes;
 }
 
 /**
@@ -1343,6 +1314,5 @@ export = {
   // Exported for programmatic use by capability-writer and tests
   setConfigValue,
   setConfigValues,
-  renderConfigValuesCandidate,
   isValidProtectedBranches,
 };

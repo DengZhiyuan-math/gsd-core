@@ -396,7 +396,6 @@ describe('release-tarball-smoke', () => {
         "const afterSurface=fs.existsSync(surfacePath)?fs.readFileSync(surfacePath):null;",
         "if(!Buffer.isBuffer(beforeAgent)||!beforeAgent.equals(fs.readFileSync(agentPath)))throw new Error('legacy output changed');",
         "if(beforeSurface===null?afterSurface!==null:!beforeSurface.equals(afterSurface))throw new Error('legacy surface state changed');",
-        "if(fs.existsSync(path.join(configDir,'.gsd-surface.pending.json')))throw new Error('legacy failure created journal');",
       ].join('');
       const legacyResult = spawnSync(process.execPath, ['-e', legacyChildScript], {
         cwd: runtimeRoot,

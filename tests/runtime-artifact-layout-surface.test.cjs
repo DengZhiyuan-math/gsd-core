@@ -11,15 +11,12 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { spawnSync } = require('node:child_process');
 
-const { writeSurface, readSurface, resolveSurface, listSurface, listSettledSurface, applySurface } = require('../gsd-core/bin/lib/surface.cjs');
-const { acquireLock, releaseLock } = require('../gsd-core/bin/lib/capability-lock.cjs');
+const { writeSurface, readSurface, resolveSurface, listSurface, applySurface } = require('../gsd-core/bin/lib/surface.cjs');
 const { loadSkillsManifest, writeActiveProfile, resolveProfile } = require('../gsd-core/bin/lib/install-profiles.cjs');
 const { resolveRuntimeArtifactLayout, resolveRuntimeArtifactLayoutForInstall } = require('../gsd-core/bin/lib/runtime-artifact-layout.cjs');
 const { CLUSTERS, allClusteredSkills } = require('../gsd-core/bin/lib/clusters.cjs');
 const { createTempDir, cleanup, sandboxHome } = require('./helpers.cjs');
-const surfaceTransactionFixture = require('./helpers/surface-transaction-fixture.cjs');
 
 const REAL_COMMANDS_DIR = path.join(__dirname, '..', 'commands', 'gsd');
 
@@ -565,52 +562,10 @@ describe('applySurface', () => {
     assert.equal(fs.readFileSync(path.join(firstDest, 'gsd-alpha.md'), 'utf8'), 'old alpha\n');
     assert.equal(fs.readFileSync(path.join(secondDest, 'gsd-beta.md'), 'utf8'), 'old beta\n');
     assert.equal(fs.readFileSync(path.join(root, '.gsd-surface.json'), 'utf8'), oldSurface);
-    assert.ok(!fs.existsSync(path.join(root, '.gsd-surface.pending.json')));
   });
 
-  test('#4132: a later entry promotion failure rolls earlier entries back to exact all-old', (t) => {
-    const root = createTempDir('gsd-surface-promotion-failure-');
-    t.after(() => cleanup(root));
-    const firstDest = path.join(root, 'first');
-    const secondDest = path.join(root, 'second');
-    fs.mkdirSync(firstDest, { recursive: true });
-    fs.mkdirSync(secondDest, { recursive: true });
-    fs.writeFileSync(path.join(firstDest, 'gsd-alpha.md'), 'old alpha\n');
-    fs.writeFileSync(path.join(secondDest, 'gsd-beta.md'), 'old beta\n');
-    const stagedFirst = path.join(root, 'staged-first');
-    const stagedSecond = path.join(root, 'staged-second');
-    fs.mkdirSync(stagedFirst);
-    fs.mkdirSync(stagedSecond);
-    fs.writeFileSync(path.join(stagedFirst, 'alpha.md'), 'new alpha\n');
-    fs.writeFileSync(path.join(stagedSecond, 'beta.md'), 'new beta\n');
-    const oldSurface = surfaceBytesForTest({ baseProfile: 'full', disabledClusters: [], explicitAdds: [], explicitRemoves: [] });
-    fs.writeFileSync(path.join(root, '.gsd-surface.json'), oldSurface);
-    const layout = {
-      runtime: 'claude', configDir: root, scope: 'local', kinds: [
-        { kind: 'commands', destSubpath: 'first', prefix: 'gsd-', stage: () => stagedFirst },
-        { kind: 'commands', destSubpath: 'second', prefix: 'gsd-', stage: () => stagedSecond },
-      ],
-    };
-    const failedTarget = path.join(secondDest, 'gsd-beta.md');
-    const realRenameSync = fs.renameSync;
-    let injected = false;
-    t.mock.method(fs, 'renameSync', (from, to) => {
-      if (!injected && path.resolve(String(to)) === path.resolve(failedTarget)) {
-        injected = true;
-        throw new Error('injected promotion failure');
-      }
-      return realRenameSync(from, to);
-    });
-
-    assert.throws(() => applySurface(root, layout, new Map([['alpha', []], ['beta', []]])), /injected promotion failure/);
-    assert.equal(fs.readFileSync(path.join(firstDest, 'gsd-alpha.md'), 'utf8'), 'old alpha\n');
-    assert.equal(fs.readFileSync(path.join(secondDest, 'gsd-beta.md'), 'utf8'), 'old beta\n');
-    assert.equal(fs.readFileSync(path.join(root, '.gsd-surface.json'), 'utf8'), oldSurface);
-    assert.ok(!fs.existsSync(path.join(root, '.gsd-surface.pending.json')));
-  });
-
-  test('#4132: a surface commit rename failure rolls promoted artifacts back', (t) => {
-    const root = createTempDir('gsd-surface-commit-failure-');
+  test('#4132: candidate surface state is published after materialization', (t) => {
+    const root = createTempDir('gsd-surface-state-last-');
     t.after(() => cleanup(root));
     const dest = path.join(root, 'commands');
     const staged = path.join(root, 'staged');
@@ -620,265 +575,44 @@ describe('applySurface', () => {
     fs.writeFileSync(path.join(staged, 'alpha.md'), 'new alpha\n');
     const oldState = { baseProfile: 'full', disabledClusters: [], explicitAdds: [], explicitRemoves: [] };
     const newState = { ...oldState, disabledClusters: ['ui'] };
-    const oldSurface = surfaceBytesForTest(oldState);
-    const surfacePath = path.join(root, '.gsd-surface.json');
-    fs.writeFileSync(surfacePath, oldSurface);
-    const layout = {
-      runtime: 'claude', configDir: root, scope: 'local', kinds: [
-        { kind: 'commands', destSubpath: 'commands', prefix: 'gsd-', stage: () => staged },
-      ],
-    };
-    const realRenameSync = fs.renameSync;
-    t.mock.method(fs, 'renameSync', (from, to) => {
-      if (path.resolve(String(to)) === path.resolve(surfacePath)) throw new Error('injected surface commit failure');
-      return realRenameSync(from, to);
-    });
-
-    assert.throws(
-      () => applySurface(root, layout, new Map([['alpha', []]]), undefined, undefined, {
-        surfaceState: newState,
-        expectedSurface: { exists: true, bytes: oldSurface },
-      }),
-      /injected surface commit failure/,
-    );
-    assert.equal(fs.readFileSync(path.join(dest, 'gsd-alpha.md'), 'utf8'), 'old alpha\n');
-    assert.equal(fs.readFileSync(surfacePath, 'utf8'), oldSurface);
-    assert.ok(!fs.existsSync(path.join(root, '.gsd-surface.pending.json')));
-  });
-
-  test('#4132: ambiguous directory fsync after surface rename settles all-new on reconciliation', (t) => {
-    const root = createTempDir('gsd-surface-ambiguous-fsync-');
-    t.after(() => cleanup(root));
-    const dest = path.join(root, 'commands');
-    fs.mkdirSync(dest, { recursive: true });
-    fs.writeFileSync(path.join(dest, 'gsd-alpha.md'), 'old alpha\n');
-    const oldState = { baseProfile: 'full', disabledClusters: [], explicitAdds: [], explicitRemoves: [] };
-    const newState = { ...oldState, disabledClusters: ['ui'] };
-    const surfacePath = path.join(root, '.gsd-surface.json');
-    fs.writeFileSync(surfacePath, surfaceBytesForTest(oldState));
+    writeSurface(root, oldState);
     const layout = {
       runtime: 'claude', configDir: root, scope: 'local', kinds: [
         { kind: 'commands', destSubpath: 'commands', prefix: 'gsd-', stage: () => {
-          const staged = fs.mkdtempSync(path.join(root, 'stage-source-'));
-          fs.writeFileSync(path.join(staged, 'alpha.md'), 'new alpha\n');
+          assert.deepEqual(readSurface(root), oldState, 'candidate must not be visible while staging');
           return staged;
         } },
       ],
     };
 
-    const realRenameSync = fs.renameSync;
-    const realFsyncSync = fs.fsyncSync;
-    let surfaceRenamed = false;
-    let injected = false;
-    t.mock.method(fs, 'renameSync', (from, to) => {
-      const result = realRenameSync(from, to);
-      if (path.resolve(String(to)) === path.resolve(surfacePath)) surfaceRenamed = true;
-      return result;
-    });
-    t.mock.method(fs, 'fsyncSync', (fd) => {
-      if (surfaceRenamed && !injected) {
-        injected = true;
-        throw new Error('injected ambiguous directory fsync failure');
-      }
-      return realFsyncSync(fd);
-    });
-
-    const committed = applySurface(root, layout, new Map([['alpha', []]]), undefined, undefined, { surfaceState: newState });
-    assert.ok(injected);
-    assert.match(committed.warning, /cleanup\/recovery required/);
-    assert.equal(fs.readFileSync(path.join(dest, 'gsd-alpha.md'), 'utf8'), 'new alpha\n');
-    assert.deepEqual(readSurface(root).disabledClusters, ['ui']);
-    assert.ok(fs.existsSync(path.join(root, '.gsd-surface.pending.json')), 'ambiguous commit retains custody');
-
     applySurface(root, layout, new Map([['alpha', []]]), undefined, undefined, { surfaceState: newState });
-    assert.ok(!fs.existsSync(path.join(root, '.gsd-surface.pending.json')));
+
     assert.equal(fs.readFileSync(path.join(dest, 'gsd-alpha.md'), 'utf8'), 'new alpha\n');
+    assert.deepEqual(readSurface(root), newState);
   });
 
-  test('#4132: reset commits absent surface state only after artifact promotion', (t) => {
+  test('#4132: reset removes surface state after materialization', (t) => {
     const root = createTempDir('gsd-surface-reset-state-last-');
     t.after(() => cleanup(root));
     const dest = path.join(root, 'commands');
     const staged = path.join(root, 'staged');
     fs.mkdirSync(dest, { recursive: true });
     fs.mkdirSync(staged);
-    fs.writeFileSync(path.join(dest, 'gsd-alpha.md'), 'old alpha\n');
     fs.writeFileSync(path.join(staged, 'alpha.md'), 'reset alpha\n');
-    const oldState = { baseProfile: 'core', disabledClusters: ['ui'], explicitAdds: [], explicitRemoves: [] };
-    const oldBytes = surfaceBytesForTest(oldState);
-    fs.writeFileSync(path.join(root, '.gsd-surface.json'), oldBytes);
     writeActiveProfile(root, 'full');
+    writeSurface(root, { baseProfile: 'core', disabledClusters: ['ui'], explicitAdds: [], explicitRemoves: [] });
     const layout = {
       runtime: 'claude', configDir: root, scope: 'local', kinds: [
         { kind: 'commands', destSubpath: 'commands', prefix: 'gsd-', stage: () => staged },
       ],
     };
 
-    applySurface(root, layout, new Map([['alpha', []]]), undefined, undefined, {
-      surfaceState: null,
-      expectedSurface: { exists: true, bytes: oldBytes },
-    });
+    applySurface(root, layout, new Map([['alpha', []]]), undefined, undefined, { surfaceState: null });
 
     assert.equal(fs.existsSync(path.join(root, '.gsd-surface.json')), false);
     assert.equal(fs.readFileSync(path.join(dest, 'gsd-alpha.md'), 'utf8'), 'reset alpha\n');
-    assert.ok(!fs.existsSync(path.join(root, '.gsd-surface.pending.json')));
   });
 
-  test('#4132: settled status reports retry instead of racing a live writer', (t) => {
-    const root = createTempDir('gsd-surface-settled-reader-');
-    t.after(() => cleanup(root));
-    const layout = { runtime: 'claude', configDir: root, scope: 'local', kinds: [] };
-    const handle = acquireLock(path.join(root, '.gsd-surface.lock'));
-    assert.ok(handle);
-    t.after(() => releaseLock(handle));
-
-    assert.throws(
-      () => listSettledSurface(root, layout, new Map([['alpha', []]])),
-      /in progress; retry/,
-    );
-  });
-
-  test('#4132: post-commit journal cleanup failure reports success and next reconciliation cleans it', (t) => {
-    const root = createTempDir('gsd-surface-cleanup-failure-');
-    t.after(() => cleanup(root));
-    const dest = path.join(root, 'commands');
-    fs.mkdirSync(dest, { recursive: true });
-    fs.writeFileSync(path.join(dest, 'gsd-alpha.md'), 'old alpha\n');
-    const newState = { baseProfile: 'full', disabledClusters: ['ui'], explicitAdds: [], explicitRemoves: [] };
-    const journalPath = path.join(root, '.gsd-surface.pending.json');
-    const layout = {
-      runtime: 'claude', configDir: root, scope: 'local', kinds: [
-        { kind: 'commands', destSubpath: 'commands', prefix: 'gsd-', stage: () => {
-          const staged = fs.mkdtempSync(path.join(root, 'stage-source-'));
-          fs.writeFileSync(path.join(staged, 'alpha.md'), 'new alpha\n');
-          return staged;
-        } },
-      ],
-    };
-    const realRmSync = fs.rmSync;
-    let injected = false;
-    t.mock.method(fs, 'rmSync', (target, options) => {
-      if (!injected && path.resolve(String(target)) === path.resolve(journalPath)) {
-        injected = true;
-        throw new Error('injected journal cleanup failure');
-      }
-      // eslint-disable-next-line local/no-raw-rmsync-in-tests -- fault injection must delegate non-journal cleanup to the captured implementation
-      return realRmSync(target, options);
-    });
-
-    assert.doesNotThrow(() => applySurface(root, layout, new Map([['alpha', []]]), undefined, undefined, { surfaceState: newState }));
-    assert.ok(injected);
-    assert.deepEqual(readSurface(root).disabledClusters, ['ui']);
-    assert.ok(fs.existsSync(journalPath));
-
-    const lockPath = path.join(root, '.gsd-surface.lock');
-    fs.writeFileSync(lockPath, 'crashed-writer');
-    const stale = new Date(Date.now() - 11 * 60 * 1000);
-    fs.utimesSync(lockPath, stale, stale);
-    const settled = listSettledSurface(root, layout, new Map([['alpha', []]]));
-    assert.deepEqual(settled.enabled, ['alpha']);
-    assert.ok(!fs.existsSync(journalPath));
-    assert.equal(fs.readFileSync(path.join(dest, 'gsd-alpha.md'), 'utf8'), 'new alpha\n');
-  });
-
-  for (const mode of ['changing', 'neutral']) {
-    const events = surfaceTransactionFixture.EVENTS[mode];
-    const commitEvent = mode === 'changing'
-      ? 'surface:committed'
-      : 'transaction:completion-recorded';
-    const commitIndex = events.indexOf(commitEvent);
-
-    for (const event of events) {
-      test(`#4132 T09: SIGKILL ${mode} at ${event} recovers exact committed side`, (t) => {
-        if (process.platform === 'win32') {
-          t.skip('real SIGKILL transaction matrix is POSIX-only');
-          return;
-        }
-        const root = createTempDir(`gsd-surface-crash-${mode}-`);
-        const oracle = createTempDir(`gsd-surface-oracle-${mode}-`);
-        t.after(() => { cleanup(root); cleanup(oracle); });
-        surfaceTransactionFixture.setupFixture(root);
-        surfaceTransactionFixture.setupExpectedNewFixture(oracle, mode);
-        const exactOld = surfaceTransactionFixture.snapshotSettled(root);
-        const exactNew = surfaceTransactionFixture.snapshotSettled(oracle);
-
-        const child = spawnSync(process.execPath, [
-          path.join(__dirname, 'fixtures', 'surface-transaction-crash-child.cjs'),
-          root,
-          mode,
-          event,
-        ], { timeout: 15_000 });
-        assert.equal(child.signal, 'SIGKILL', `child must be killed at ${event}: ${child.stderr}`);
-        assert.equal(
-          fs.readFileSync(path.join(root, '.surface-crash-event'), 'utf8').trim(),
-          event,
-          'child must report the selected semantic boundary before SIGKILL',
-        );
-
-        const lockPath = path.join(root, '.gsd-surface.lock');
-        const stale = new Date(Date.now() - 120_000);
-        const lockBody = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-        lockBody.ts = stale.getTime();
-        fs.writeFileSync(lockPath, JSON.stringify(lockBody));
-        fs.utimesSync(lockPath, stale, stale);
-
-        listSettledSurface(
-          root,
-          surfaceTransactionFixture.layoutFor(root),
-          surfaceTransactionFixture.manifestForFixture(),
-          undefined,
-          undefined,
-          surfaceTransactionFixture.gatePath(root),
-        );
-
-        const expected = events.indexOf(event) >= commitIndex ? exactNew : exactOld;
-        assert.deepEqual(surfaceTransactionFixture.snapshotSettled(root), expected);
-        assert.deepEqual(surfaceTransactionFixture.custodyPaths(root), []);
-      });
-    }
-  }
-
-  test('#4132: recovery preserves custody when surface bytes match neither recorded side', (t) => {
-    const root = createTempDir('gsd-surface-recovery-conflict-');
-    t.after(() => cleanup(root));
-    surfaceTransactionFixture.setupFixture(root);
-    const surfacePath = path.join(root, '.gsd-surface.json');
-
-    const child = spawnSync(process.execPath, [
-      path.join(__dirname, 'fixtures', 'surface-transaction-crash-child.cjs'),
-      root,
-      'changing',
-      'gate:new-promoted',
-    ], { timeout: 15_000 });
-    assert.equal(child.signal, 'SIGKILL');
-    const journalPath = path.join(root, '.gsd-surface.pending.json');
-    const journalBefore = fs.readFileSync(journalPath, 'utf8');
-    const externalSurface = '{"external":true}\n';
-    fs.writeFileSync(surfacePath, externalSurface);
-
-    const lockPath = path.join(root, '.gsd-surface.lock');
-    const stale = new Date(Date.now() - 120_000);
-    const lockBody = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-    lockBody.ts = stale.getTime();
-    fs.writeFileSync(lockPath, JSON.stringify(lockBody));
-    fs.utimesSync(lockPath, stale, stale);
-
-    const layout = surfaceTransactionFixture.layoutFor(root);
-    assert.throws(
-      () => applySurface(
-        root,
-        layout,
-        surfaceTransactionFixture.manifestForFixture(),
-        undefined,
-        undefined,
-        surfaceTransactionFixture.applyOptions(root, 'changing'),
-      ),
-      /matches neither recorded old nor new bytes/,
-    );
-    assert.equal(fs.readFileSync(surfacePath, 'utf8'), externalSurface);
-    assert.equal(fs.readFileSync(journalPath, 'utf8'), journalBefore);
-    assert.ok(fs.readdirSync(root).some((name) => name.startsWith('.gsd-surface-backup-')));
-  });
 });
 
 // ─── resolveSurface ──────────────────────────────────────────────────────────

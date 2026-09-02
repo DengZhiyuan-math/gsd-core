@@ -40,7 +40,6 @@ const { resolveCapabilityRuntimeState, _resolveManifest, _resolveCommandsGsdDir 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 import surfaceMod = require('./surface.cjs');
 const { readSurface, writeSurface, applySurface } = surfaceMod;
-type ApplySurfaceOptions = NonNullable<Parameters<typeof applySurface>[5]>;
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 import installProfilesMod = require('./install-profiles.cjs');
@@ -48,11 +47,11 @@ const { readActiveProfile } = installProfilesMod;
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 import configMod = require('./config.cjs');
-const { setConfigValues, renderConfigValuesCandidate } = configMod;
+const { setConfigValues } = configMod;
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 import planningWorkspaceMod = require('./planning-workspace.cjs');
-const { planningDir, withPlanningLock } = planningWorkspaceMod;
+const { planningDir } = planningWorkspaceMod;
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 import nodefs = require('fs');
@@ -275,18 +274,7 @@ function setCapabilityState(
 
   // ── Step 4: APPLY PASS ────────────────────────────────────────────────────
 
-  const surfaceFilePath = nodepath.join(resolvedConfigDir, '.gsd-surface.json');
-  let expectedSurface: { exists: boolean; bytes: string } = { exists: false, bytes: '' };
-  try {
-    expectedSurface = { exists: true, bytes: nodefs.readFileSync(surfaceFilePath, 'utf8') };
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-      errors.push(`surface state is unreadable: ${(err as Error).message}`);
-      return { capabilities: before.capabilities, warnings, errors };
-    }
-  }
   let pendingSurfaceForCommit: SurfaceState | undefined;
-  let surfaceChanged = false;
 
   // ── Surface writes ────────────────────────────────────────────────────────
   if (needsSurface && (idsToDisable.length > 0 || idsToEnable.length > 0)) {
@@ -297,6 +285,7 @@ function setCapabilityState(
       explicitAdds: [],
       explicitRemoves: [],
     };
+    let surfaceChanged = false;
 
     for (const id of idsToDisable) {
       // Add id to disabledClusters (dedupe)
@@ -351,44 +340,38 @@ function setCapabilityState(
       }
     }
 
-    if (surfaceChanged) pendingSurfaceForCommit = pendingSurface;
+    if (surfaceChanged) {
+      pendingSurfaceForCommit = pendingSurface;
+    }
   }
 
   // ── Config writes (once, batched) ─────────────────────────────────────────
-  // `--runtime` is itself an explicit re-materialization request, even when the
-  // desired capability state carries no enabled-axis delta (for example
-  // `capability set <id> --runtime claude`).  Do not gate the materialization
-  // on `needsSurface`, which only tracks enabled=true/false mutations.
-  const materializesSurface = !!opts?.materialize;
-  if (pendingGateWrites.length > 0 && !materializesSurface) {
+  if (pendingGateWrites.length > 0) {
     setConfigValues(cwd, pendingGateWrites);
   }
 
-  // State-only callers deliberately omit materialization. Preserve that
-  // existing interface while materializing callers commit the candidate from
-  // applySurface only after artifacts (and any gate participant) are promoted.
-  if (surfaceChanged && !materializesSurface && pendingSurfaceForCommit) {
+  // State-only callers preserve the existing direct-write behavior. A caller
+  // that requests materialization lets applySurface publish the candidate only
+  // after every artifact kind has staged and synchronized successfully.
+  if (pendingSurfaceForCommit && !opts?.materialize) {
     writeSurface(resolvedConfigDir, pendingSurfaceForCommit);
   }
 
   // ── Materialize (optional) ────────────────────────────────────────────────
-  if (materializesSurface && opts?.materialize) {
+  if (opts?.materialize) {
     const { runtime, scope } = opts.materialize;
     try {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const runtimeArtifactLayout = require('./runtime-artifact-layout.cjs') as {
-        resolveRuntimeArtifactLayout: (
-          runtime: string,
-          configDir: string,
-          scope: string,
-          capabilityRegistry?: unknown,
-        ) => Parameters<typeof applySurface>[1];
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        resolveRuntimeArtifactLayout: (runtime: string, configDir: string, scope: string, capabilityRegistry?: unknown) => any;
       };
       // #2322: thread the SAME composed registry (loaded above, includeInstalled:true)
       // into layout resolution so the skills kind's stage() closure can bind a
       // third-party capability skill to its declaring capId at staging time —
       // required for BOTH the '*' (full-profile) fill-in and the ownership binding
       // (see resolveRuntimeArtifactLayout's #2322 doc comment).
+      // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
       const layout = runtimeArtifactLayout.resolveRuntimeArtifactLayout(runtime, resolvedConfigDir, scope, registry);
       const commandsGsdDir = _resolveCommandsGsdDir();
       const manifest = _resolveManifest(commandsGsdDir, resolvedConfigDir);
@@ -401,34 +384,13 @@ function setCapabilityState(
       // Parity is proven when resolveAttribution IS provided (see the
       // folded:issue-1575-agent-descriptor-parity describe block in
       // tests/golden-parity-single-source.test.cjs).
-      const configJsonPath = nodepath.join(planningDir(cwd), 'config.json');
-      const applyOpts: ApplySurfaceOptions = {
-        expectedSurface,
+      // eslint-disable-next-line @typescript-eslint/no-unsafe-argument
+      applySurface(resolvedConfigDir, layout, manifest, undefined, registry, {
         ...(pendingSurfaceForCommit ? { surfaceState: pendingSurfaceForCommit } : {}),
-        ...(opts.materialize.resolveAttribution ? { resolveAttribution: opts.materialize.resolveAttribution } : {}),
-      };
-      if (pendingGateWrites.length > 0) {
-        applyOpts['gatePath'] = configJsonPath;
-        applyOpts['withGateLock'] = <T,>(fn: () => T): T => withPlanningLock(cwd, fn);
-        applyOpts['prepareGateParticipant'] = (): { path: string; oldExists: boolean; oldBytes: string; newBytes: string } => {
-          let oldExists = false;
-          let oldBytes = '';
-          try {
-            oldBytes = nodefs.readFileSync(configJsonPath, 'utf8');
-            oldExists = true;
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-          }
-          return {
-            path: configJsonPath,
-            oldExists,
-            oldBytes,
-            newBytes: renderConfigValuesCandidate(oldExists ? oldBytes : null, pendingGateWrites),
-          };
-        };
-      }
-      const applied = applySurface(resolvedConfigDir, layout, manifest, undefined, registry, applyOpts);
-      if (applied.warning) warnings.push(applied.warning);
+        ...(opts.materialize.resolveAttribution
+          ? { resolveAttribution: opts.materialize.resolveAttribution }
+          : {}),
+      });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       // Fix C: materialise was explicitly requested — a failure is an error (non-zero exit),

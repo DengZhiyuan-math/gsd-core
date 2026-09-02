@@ -428,9 +428,9 @@ describe('capability-writer: setCapabilityState', () => {
   });
 
   // ── Test 15 (Fix C): materialise failure → error, not warning ─────────────
-  test('Fix C: materialise failure is an error (not a warning)', (t) => {
+  test('Fix C: materialise failure is an error (not a warning)', () => {
     const { rcd, cwd } = makeTempDirs();
-    t.after(() => { cleanup(rcd); cleanup(cwd); });
+    try {
       // Use an invalid runtime that throws in resolveRuntimeArtifactLayout
       const result = setCapabilityState(
         cwd, rcd,
@@ -447,137 +447,15 @@ describe('capability-writer: setCapabilityState', () => {
       const materialiseWarning = result.warnings.find((w) => w.includes('materialize failed'));
       assert.equal(materialiseWarning, undefined,
         `materialise failure must not appear in warnings, got: ${JSON.stringify(result.warnings)}`);
-  });
-
-  test('#4132: failed mixed materialization preserves exact surface and config bytes', (t) => {
-    const { rcd, cwd } = makeTempDirs();
-    t.after(() => { cleanup(rcd); cleanup(cwd); });
-      const surfacePath = path.join(rcd, '.gsd-surface.json');
-      const configPath = path.join(cwd, '.planning', 'config.json');
-      const oldSurface = '{\n  "baseProfile": "full",\n  "disabledClusters": [],\n  "explicitAdds": [],\n  "explicitRemoves": []\n}\n';
-      const oldConfig = '{\n  "unrelated": { "keep": true },\n  "workflow": { "code_review": true }\n}\n';
-      fs.writeFileSync(surfacePath, oldSurface);
-      fs.writeFileSync(configPath, oldConfig);
-
-      const result = setCapabilityState(
-        cwd,
-        rcd,
-        [
-          { id: 'ui', enabled: false },
-          { id: 'code-review', gates: { 'workflow.code_review': false } },
-        ],
-        { materialize: { runtime: 'definitely-not-a-runtime', scope: 'global' } },
+      assert.equal(
+        readSurface(rcd),
+        null,
+        'a failed materialization must not publish the computed surface state',
       );
-
-      assert.ok(result.errors.some((message) => message.includes('materialize failed')));
-      assert.equal(fs.readFileSync(surfacePath, 'utf8'), oldSurface);
-      assert.equal(fs.readFileSync(configPath, 'utf8'), oldConfig);
-      assert.ok(!fs.existsSync(path.join(rcd, '.gsd-surface.pending.json')));
-  });
-
-  test('#4132: successful mixed surface and gate request commits all-new with no custody residue', (t) => {
-    const { rcd, cwd } = makeTempDirs();
-    t.after(() => { cleanup(rcd); cleanup(cwd); });
-      const configPath = path.join(cwd, '.planning', 'config.json');
-      fs.writeFileSync(configPath, JSON.stringify({ unrelated: { keep: true }, workflow: { code_review: true } }, null, 2));
-
-      const result = setCapabilityState(
-        cwd,
-        rcd,
-        [
-          { id: 'ui', enabled: false },
-          { id: 'code-review', gates: { 'workflow.code_review': false } },
-        ],
-        { materialize: { runtime: 'claude', scope: 'local' } },
-      );
-
-      assert.deepEqual(result.errors, []);
-      const surface = readSurface(rcd);
-      assert.ok(surface.disabledClusters.includes('ui'));
-      const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-      assert.equal(config.workflow.code_review, false);
-      assert.deepEqual(config.unrelated, { keep: true });
-      assert.ok(fs.existsSync(path.join(rcd, 'commands', 'gsd-help.md')));
-      const residue = [rcd, path.join(cwd, '.planning')]
-        .flatMap((dir) => fs.readdirSync(dir).filter((name) => name.includes('gsd-surface-')));
-      assert.deepEqual(residue, []);
-  });
-
-  test('#4132: post-commit recovery warning is preserved in the public result envelope', (t) => {
-    const { rcd, cwd } = makeTempDirs();
-    t.after(() => { cleanup(rcd); cleanup(cwd); });
-    const journalPath = path.join(rcd, '.gsd-surface.pending.json');
-    const originalRmSync = fs.rmSync;
-    let injected = false;
-    t.mock.method(fs, 'rmSync', (target, options) => {
-      if (!injected && path.resolve(String(target)) === path.resolve(journalPath)) {
-        injected = true;
-        throw new Error('injected post-commit cleanup failure');
-      }
-      // eslint-disable-next-line local/no-raw-rmsync-in-tests -- fault injection delegates all non-journal cleanup to the captured implementation
-      return originalRmSync(target, options);
-    });
-
-    const result = setCapabilityState(
-      cwd,
-      rcd,
-      [{ id: 'ui', enabled: false }],
-      { materialize: { runtime: 'claude', scope: 'local' } },
-    );
-
-    assert.deepEqual(result.errors, []);
-    assert.ok(injected);
-    assert.ok(result.warnings.some((message) => message.includes('cleanup/recovery required')));
-    assert.ok(fs.existsSync(journalPath));
-    assert.ok(readSurface(rcd).disabledClusters.includes('ui'));
-  });
-
-  test('#4132: config promotion failure rolls artifacts, surface, and exact config bytes back', (t) => {
-    const { rcd, cwd } = makeTempDirs();
-    t.after(() => { cleanup(rcd); cleanup(cwd); });
-    const surfacePath = path.join(rcd, '.gsd-surface.json');
-    const configPath = path.join(cwd, '.planning', 'config.json');
-    const oldSurface = '{"baseProfile":"full","disabledClusters":[],"explicitAdds":[],"explicitRemoves":[]}\n';
-    const oldConfig = '{\n  "workflow": { "code_review": true },\n  "unrelated": 7\n}\n';
-    fs.writeFileSync(surfacePath, oldSurface);
-    fs.writeFileSync(configPath, oldConfig);
-
-    const originalRenameSync = fs.renameSync;
-    let injected = false;
-    t.mock.method(fs, 'renameSync', function injectConfigPromotionFailure(source, destination) {
-      if (!injected && path.resolve(destination) === path.resolve(configPath) && String(source).includes('gsd-surface-stage')) {
-        injected = true;
-        throw new Error('injected config promotion failure');
-      }
-      return originalRenameSync.apply(fs, arguments);
-    });
-      const result = setCapabilityState(
-        cwd,
-        rcd,
-        [
-          { id: 'ui', enabled: false },
-          { id: 'code-review', gates: { 'workflow.code_review': false } },
-        ],
-        { materialize: { runtime: 'claude', scope: 'local' } },
-      );
-      assert.ok(result.errors.some((message) => message.includes('materialize failed')));
-      assert.ok(injected, 'the config promotion boundary must be exercised');
-      assert.strictEqual(fs.readFileSync(surfacePath, 'utf8'), oldSurface);
-      assert.strictEqual(fs.readFileSync(configPath, 'utf8'), oldConfig);
-      assert.ok(!fs.existsSync(path.join(rcd, 'commands', 'gsd-help.md')));
-      assert.ok(!fs.existsSync(path.join(rcd, '.gsd-surface.pending.json')));
-  });
-
-  test('#4132: gate-only request keeps the planning-lock path and creates no surface custody', (t) => {
-    const { rcd, cwd } = makeTempDirs();
-    t.after(() => { cleanup(rcd); cleanup(cwd); });
-      const result = setCapabilityState(cwd, rcd, [
-        { id: 'code-review', gates: { 'workflow.code_review': false } },
-      ], { materialize: { runtime: 'claude', scope: 'local' } });
-      assert.deepEqual(result.errors, []);
-      assert.equal(readConfig(cwd).workflow.code_review, false);
-      assert.ok(!fs.existsSync(path.join(rcd, '.gsd-surface.pending.json')));
-      assert.ok(!fs.existsSync(path.join(rcd, '.gsd-surface.json')));
+    } finally {
+      cleanup(rcd);
+      cleanup(cwd);
+    }
   });
 
   // ── Test 16 (Fix D): malformed config.json → error, surface NOT written ───
