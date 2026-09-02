@@ -177,7 +177,8 @@ function isReadableDirectory(candidate: string, routed: boolean): boolean {
         if (!isReadableDirectory(child, routed)) return false;
         readableFiles += 1;
       } else if (childStat.isFile()) {
-        io.readFileSync(child);
+        if (routed) io.readFileSync(child);
+        else fs.accessSync(child, fs.constants.R_OK);
         readableFiles += 1;
       } else {
         return false;
